@@ -737,6 +737,14 @@ class Review(Base):
         self.assertNotIn("k120", r.s["reported"])
         self.assertIn("k10", r.s["reported"])
 
+    def test_escaped_size_is_capped(self):
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        for i in range(10):
+            r.report(f"amp{i}", "&" * 3400)
+        r.summary()
+        posted = self.notes_to(OWNER)[-1]["text"]
+        self.assertLess(len(posted), 40000)
+
 
 class SlackIO(unittest.TestCase):
     def test_http_429_is_ratelimited(self):

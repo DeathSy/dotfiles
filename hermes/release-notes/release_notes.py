@@ -928,10 +928,12 @@ class Run:
                 r = self.io.slack("conversations.history", channel=n["channel"], oldest=str(n["claimed_at"] - 60),
                                   include_all_metadata="true", limit="200", cursor=cursor)
             except Transient:
-                return
+                return self.age(f"recover:{nid}", f"recover:{nid}", f"Still can't check whether a note reached "
+                                f"its recipient ({n.get('name', n['item'])}, {n['env']}); July's DM history is unreadable.")
             if r.get("error") in ("ratelimited", "service_unavailable", "internal_error", "fatal_error",
                                   "request_timeout"):
-                return  # try again next run
+                return self.age(f"recover:{nid}", f"recover:{nid}", f"Still can't check whether a note reached "
+                                f"its recipient ({n.get('name', n['item'])}, {n['env']}); Slack keeps refusing.")
             if not r.get("ok"):
                 self.report(f"history:{r.get('error')}", f"Can't read July's DMs to check sent notes "
                                                           f"({r.get('error')}); check the bot's im:history scope.")
@@ -939,12 +941,14 @@ class Run:
             for m in r.get("messages", []):
                 md = m.get("metadata") or {}
                 if md.get("event_type") == "july_release_note" and (md.get("event_payload") or {}).get("key") == nid:
+                    self.clear_age(f"recover:{nid}")
                     self.mark_sent(nid, n, m["ts"])
                     return
             cursor = (r.get("response_metadata") or {}).get("next_cursor")
             if not cursor:
                 break
         if self.io.now() - n["claimed_at"] > CLAIM_UNKNOWN:
+            self.clear_age(f"recover:{nid}")
             n.update(status="unknown")
             p = self.by_slack.get(n["to"], {})
             self.report(f"unknown:{nid}", f"Unknown whether the note reached {p.get('name', n['to'])}: "
@@ -1052,14 +1056,16 @@ class Run:
             return
         batch, size = [], 0
         for l in lines:
-            if len(batch) >= 100 or size + len(l[1]) > 35000:
+            n = len(slack_escape(l[1])) + 4
+            if len(batch) >= 100 or size + n > 35000:
                 break
             batch.append(l)
-            size += len(l[1]) + 4
+            size += n
         rest = lines[len(batch):] if batch else lines[1:]
+        body = [slack_escape(t) for _, t in batch] if batch else [slack_escape(lines[0][1])[:35000]]
         if not batch:  # a single oversized line
-            batch = [[lines[0][0], lines[0][1][:35000]]]
-        text = "Release notes:\n" + "\n".join(f"• {slack_escape(t)}" for _, t in batch)
+            batch = [lines[0]]
+        text = "Release notes:\n" + "\n".join(f"• {t}" for t in body)
         if rest:
             text += f"\n• … {len(rest)} more in the next summary."
         try:
@@ -1074,6 +1080,8 @@ class Run:
             self.s["unsent"] = rest[-300:]
         else:
             self.s["unsent"] = lines[-300:]
+            if len(lines) > 300:
+                self.s["unsent"][0] = [None, f"… {len(lines) - 299} older summary lines were dropped."]
             print(f"release-notes: owner summary not sent ({r.get('error')}); its lines wait for the next run")
 
 
