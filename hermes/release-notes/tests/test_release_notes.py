@@ -103,6 +103,8 @@ class FakeIO:
             raise rn.Permanent("no commit")
         if base.endswith("/files"):
             return [{"filename": "apps/core/x.ts"}]
+        if base == "user":
+            return {"login": "owner"}
         raise AssertionError(path)
 
     def gh_graphql(self, query, strings, ints):
@@ -129,14 +131,15 @@ class FakeIO:
             return {"ok": True, "ts": f"{len(self.posts)}.0"}
         if method == "chat.getPermalink":
             return {"ok": True, "permalink": "https://slack/p" + kw["message_ts"]}
-        if method == "conversations.history":
+        if method in ("conversations.history", "conversations.replies"):
             return {"ok": True, "messages": [{"ts": "9.0", "metadata": p.get("metadata")} for p in self.posts]}
         raise AssertionError(method)
 
 
-def pr(n, sha, title="Add feature", head="feat/x", body=None):
+def pr(n, sha, title="Add feature", head="feat/x", body=None, author="owner", created="2027-01-15T06:00:00Z"):
     return {"number": n, "html_url": f"https://github.com/org/svc/pull/{n}", "title": title, "merged_at": "2027",
-            "merge_commit_sha": sha, "head": {"ref": head}, "body": body or ""}
+            "merge_commit_sha": sha, "head": {"ref": head}, "body": body or "", "user": {"login": author},
+            "created_at": created}
 
 
 class Base(unittest.TestCase):
@@ -744,6 +747,124 @@ class Review(Base):
         r.summary()
         posted = self.notes_to(OWNER)[-1]["text"]
         self.assertLess(len(posted), 40000)
+
+
+class JulyTasks(Base):
+    """Release notes for tasks someone asked July for in Slack."""
+
+    TID = "july-saas-ab12"
+
+    def setUp(self):
+        super().setUp()
+        self.ledger = os.path.join(self.dir, "ledger.jsonl")
+        self.cfg["july_task_ledger"] = self.ledger
+        self.write_task(requester=ALICE)
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head=f"july/{self.TID}-banner")]
+        self.io.bodies[7] = f"Adds a banner\njuly-task: {self.TID}\n"
+
+    def write_task(self, requester, tid=None, github="org/svc", monday=None):
+        with open(self.ledger, "a") as f:
+            f.write(json.dumps({"id": tid or self.TID, "project": "saas", "github": github, "requester": requester,
+                                "channel": "C0123456789", "thread_ts": "1790000000.123456",
+                                "started_at": rn.ts("2027-01-15T05:00:00Z"), "monday": monday}) + "\n")
+
+    def deploy(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+
+    def thread_posts(self):
+        return [p for p in self.io.posts if p.get("thread_ts") == "1790000000.123456"]
+
+    def test_reply_in_task_thread_and_copy_owner(self):
+        self.deploy()
+        posts = self.thread_posts()
+        self.assertEqual(len(posts), 1)
+        self.assertEqual(posts[0]["channel"], "C0123456789")
+        self.assertIn("ปล่อยขึ้น QA แล้ว: Add feature", posts[0]["text"])
+        copies = [p for p in self.notes_to(OWNER) if p["text"].startswith("สำเนา")]
+        self.assertEqual(len(copies), 1)
+        self.assertIn("Alice", copies[0]["text"])
+
+    def test_owner_request_gets_no_extra_copy(self):
+        with open(self.ledger, "w"):
+            pass
+        self.write_task(requester=OWNER)
+        self.deploy()
+        self.assertEqual(len(self.thread_posts()), 1)
+        self.assertEqual([p for p in self.notes_to(OWNER) if p["text"].startswith("สำเนา")], [])
+
+    def test_monday_creator_is_the_requester_one_note(self):
+        self.io.bodies[7] += "monday: https://acme.monday.com/boards/10/pulses/500\n"   # item 500 is Alice's
+        self.deploy()
+        self.assertEqual(len(self.thread_posts()), 1)
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_monday_creator_differs_both_get_one(self):
+        self.io.items_["500"]["creator_id"] = "3"                                      # Bob's card
+        self.io.bodies[7] += "monday: https://acme.monday.com/boards/10/pulses/500\n"
+        self.deploy()
+        self.assertEqual(len(self.thread_posts()), 1)
+        self.assertEqual(len(self.notes_to(BOB)), 1)
+
+    def test_wrong_branch_gets_no_thread_note(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head="feat/other")]
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+        self.assertIn("task's branch", self.notes_to(OWNER)[-1]["text"])
+
+    def test_pr_by_someone_else_gets_no_thread_note(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head=f"july/{self.TID}-x", author="mallory")]
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_unknown_task_id_gets_no_thread_note(self):
+        self.io.bodies[7] = "july-task: july-saas-ffff\n"
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head="july/july-saas-ffff-x")]
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_pr_opened_before_task_started(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head=f"july/{self.TID}-x", created="2027-01-14T00:00:00Z")]
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_requester_not_allowed(self):
+        with open(self.ledger, "w"):
+            pass
+        self.write_task(requester="USTRANGER")
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_ambiguous_thread_post_recovered_from_replies(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.io.slack_fail = "transient"
+        self.run_once()
+        st = self.state()
+        self.assertEqual([n["status"] for n in st["outbox"].values()], ["claimed"])
+        self.io.slack_fail = None
+        self.io.posts.append({"channel": "C0123456789", "metadata": {"event_type": "july_release_note",
+                                                                     "event_payload": {"key": list(st["outbox"])[0]}}})
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["sent"])
+
+    def test_dry_run_preview_names_the_thread(self):
+        self.cfg["dry_run"] = True
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+        self.assertIn("reply in Alice's July thread", self.notes_to(OWNER)[-1]["text"])
+
+    def test_thread_note_sent_while_monday_is_down(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        r.deliver = lambda: None
+        r.main()
+        self.io.t += 600
+        self.io.monday_fail = True
+        self.run_once()
+        self.assertEqual(len(self.thread_posts()), 1)
 
 
 class SlackIO(unittest.TestCase):

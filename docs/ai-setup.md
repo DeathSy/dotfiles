@@ -1229,10 +1229,25 @@ the private overlay (`dotfiles.ai.releaseNotes`).
   note. Known gap: a monorepo PR that links a task but touches none of an
   image's `paths` is dropped without a line. The update-author path needs the
   people map's `github` logins; without them only the owner's updates count.
+- **Tasks asked of July in Slack:** `july-task start` appends every task to
+  `~/.local/state/july-tasks/ledger.jsonl` (0600, kept for good; ids only:
+  task id, requester, channel, thread, GitHub repo, start time, optional
+  `--monday <url>`), and tells the session to work on a branch
+  `july/<task-id>-…` and put `july-task: <task-id>` (and `monday: <url>` when
+  given) on their own lines in the PR description. A shipped PR counts as that
+  task's only when it names exactly one task, sits on its branch, is in the
+  task's repo, was opened after the task started and by the owner's GitHub
+  account (sessions run as him). The note then goes as a reply in the thread
+  where the task was asked (the requester must be the owner or a colleague),
+  and the owner gets a copy by DM unless he asked himself. If the PR also links
+  a monday item whose creator is someone else, that person gets the usual DM;
+  if it's the same person, the thread note is the only one. Accepted risk: a
+  chat terminal could append to the ledger, but the PR checks above and the
+  allowlist still apply and the text is the fixed template.
 - **Recipient:** the item's creator via the people map (monday id -> Slack id),
   which must be the owner or a colleague (checked at build time and at send
   time). Unmapped creators are reported, never redirected.
-- **Sending:** one note per (item, env, repo, PR); a bot DM with rich-text
+- **Sending:** one note per (item or July task, env, repo, PR); a bot DM (or the task thread) with rich-text
   blocks (no mrkdwn, link hosts limited to monday and github.com) and an
   escaped plain fallback, previews off. Before each send it re-checks the
   flags, the item (still active, same creator and board), the recipient, and
