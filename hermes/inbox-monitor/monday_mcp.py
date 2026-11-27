@@ -2,21 +2,28 @@
 """July chat's monday.com MCP server, read-only.
 
 Starts the pinned @mondaydotcomorg/monday-api-mcp (installed from hermes/monday-mcp/package-lock.json with
-`npm ci --ignore-scripts` at activation) in read-only mode (`--read-only true` and MONDAY_READONLYMODE: its parser ignores a bare flag). The server then
-registers only its READ tools
-(write tools are filtered out before registration, so its manage_tools can't enable them) and all_api_read
-refuses mutations. Hermes' tools.include then allows only a fixed list of read tools, so even a server that
-ignored read-only mode would expose no write tool.
+`npm ci --ignore-scripts` at activation) in read-only API mode. Its arg parser needs a value after a flag (a bare
+`--read-only` is silently ignored), so the flags carry one and the matching MONDAY_* variables are set too. The
+server then registers only its READ tools (write tools are filtered out before registration) and all_api_read
+refuses mutations; Hermes' tools.include allows only a fixed list of read tools on top of that.
 
-The token is read from the login Keychain here (hermes-agent/monday-api-token) and handed to the server in its
-environment only, never on a command line or in config.yaml. monday personal tokens are full read-write: the
-read-only part is the server's tool filter, not the token (docs/ai-setup.md).
+Every path here is fixed at build time (hermes.nix replaces the @...@ markers), never taken from the environment,
+so this script can't be pointed at another program. The token is read from the login Keychain
+(hermes-agent/monday-api-token) and handed to node on fd 3, where a preload puts it into process.env: it never
+appears in argv, config.yaml or the exec environment (`ps eww`). The server runs from a read-only store folder,
+so its dotenv finds no .env to load, and its API endpoint is pinned. monday personal tokens are full
+read-write: read-only is the server's tool filter plus Hermes' allowlist, not the token (docs/ai-setup.md).
 """
 import os, subprocess, sys
 
-INSTALL = os.environ.get("MONDAY_MCP_DIR", "")
-NODE = os.environ.get("MONDAY_MCP_NODE", "")
+INSTALL = "@MONDAY_DIR@"     # ~/.local/share/hermes-monday-mcp/current
+NODE = "@NODE@"              # Nix's Node 22
+PRELOAD = "@PRELOAD@"        # monday_preload.cjs, next to this script in the store
+WORKDIR = "@WORKDIR@"        # this script's read-only store folder
 ENTRY = os.path.join(INSTALL, "node_modules", "@mondaydotcomorg", "monday-api-mcp", "dist", "index.js")
+ARGS = ["--read-only", "true", "--mode", "api", "--enable-dynamic-api-tools", "false"]
+ENV = {"MONDAY_READONLYMODE": "true", "MONDAY_MODE": "api", "MONDAY_ENABLEDYNAMICAPITOOLS": "false",
+       "MONDAY_API_ENDPOINT": "https://api.monday.com/v2", "NODE_ENV": "production", "PATH": "/usr/bin:/bin"}
 
 
 def fail(msg):
@@ -25,7 +32,9 @@ def fail(msg):
 
 
 def main():
-    if not (INSTALL and NODE and os.path.isfile(ENTRY) and os.access(NODE, os.X_OK)):
+    if any(p.startswith("@") for p in (INSTALL, NODE, PRELOAD, WORKDIR)):
+        fail("run the installed copy (~/.local/share/hermes-inbox/code), not the repo file")
+    if not (os.path.isfile(ENTRY) and os.path.isfile(PRELOAD) and os.access(NODE, os.X_OK)):
         fail("the server isn't installed (rebuild garage-hq)")
     try:
         p = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", "hermes-agent", "-a",
@@ -35,11 +44,16 @@ def main():
     token = p.stdout.strip() if p.returncode == 0 else ""
     if not token:
         fail("Keychain item hermes-agent/monday-api-token is missing or locked")
-    os.chdir(INSTALL)  # its dotenv loads ./.env: make sure that's not Hermes' folder
-    env = {"MONDAY_TOKEN": token,  # 3.3.1 reads MONDAY_<ARG> (args.service.js), not the README's monday_token
-           "MONDAY_READONLYMODE": "true",  # its flag parser needs a value: a bare --read-only is silently ignored
-           "PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "NODE_ENV": "production"}
-    os.execve(NODE, [NODE, ENTRY, "--read-only", "true"], env)
+    r, w = os.pipe()
+    os.write(w, token.encode())
+    os.close(w)
+    if r != 3:
+        os.dup2(r, 3)
+        os.close(r)
+    os.set_inheritable(3, True)
+    os.chdir(WORKDIR)
+    env = dict(ENV, HOME=os.path.expanduser("~"))
+    os.execve(NODE, [NODE, "--require", PRELOAD, ENTRY] + ARGS, env)
 
 
 if __name__ == "__main__":

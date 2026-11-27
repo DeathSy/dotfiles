@@ -335,22 +335,36 @@ if cfg is not None:
 
 # ── cron jobs ───────────────────────────────────────────────────────────────
 # A job whose own enabled_toolsets names no MCP server (and no `no_mcp`) gets EVERY enabled MCP server
-# (Hermes' cron scheduler, _merge_mcp_into_per_job_toolsets): chat-only servers and the owner's personal
-# data tools would reach an unattended run. Reported, not changed (jobs belong to Hermes and the owner).
+# (Hermes' cron scheduler, _merge_mcp_into_per_job_toolsets), and a job may also name a chat-only server
+# itself: either way an unattended run would hold tools meant for chat. Reported, not changed (jobs belong to
+# Hermes and the owner).
 if cfg is not None:
+    jobs = []
     try:
         with open(os.path.join(home, "cron", "jobs.json")) as f:
             jobs_doc = json.load(f)
         jobs = jobs_doc.get("jobs") if isinstance(jobs_doc, dict) else jobs_doc
+        if not isinstance(jobs, list):
+            raise ValueError
+    except FileNotFoundError:
+        jobs = []
     except (OSError, ValueError):
         jobs = []
+        problems.append("Hermes' cron/jobs.json can't be read, so cron jobs' MCP access can't be checked")
     servers = set((cfg.get("mcp_servers") or {}) if isinstance(cfg.get("mcp_servers"), dict) else {})
     names = servers | {f"mcp-{x}" for x in servers} | {"no_mcp"}
-    for job in jobs if isinstance(jobs, list) else []:
+    chat_only = set(spec.get("chat_only_servers", []))
+    for job in jobs:
         if not isinstance(job, dict) or job.get("no_agent") or not job.get("enabled", True):
             continue
         own = job.get("enabled_toolsets")
-        if isinstance(own, list) and own and not set(map(str, own)) & names:
+        if not isinstance(own, list) or not own:
+            continue
+        own = set(map(str, own))
+        named = {x[4:] if x.startswith("mcp-") else x for x in own} & chat_only
+        if named:
+            problems.append(f"cron job {job.get('name')!r} names the chat-only MCP server(s) {', '.join(sorted(named))}")
+        elif not own & names:
             problems.append(f"cron job {job.get('name')!r} gets every MCP server (its toolsets name none); "
                             f"add `no_mcp` (or the servers it needs) to its enabled_toolsets")
 

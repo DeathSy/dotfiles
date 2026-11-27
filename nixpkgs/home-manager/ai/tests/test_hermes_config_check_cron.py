@@ -23,7 +23,8 @@ class CronJobs(unittest.TestCase):
     def problems(self, jobs, cfg=CFG):
         with open(os.path.join(self.home, "cron", "jobs.json"), "w") as f:
             json.dump({"jobs": jobs}, f)
-        ns = {"os": os, "json": json, "home": self.home, "cfg": cfg, "problems": []}
+        ns = {"os": os, "json": json, "home": self.home, "cfg": cfg, "problems": [],
+              "spec": {"chat_only_servers": ["monday"]}}
         exec(BLOCK, ns)
         return ns["problems"]
 
@@ -42,10 +43,23 @@ class CronJobs(unittest.TestCase):
             {"name": "f", "enabled": False, "enabled_toolsets": ["terminal"]},
         ]), [])
 
-    def test_unreadable_jobs_file_is_quiet(self):
-        ns = {"os": os, "json": json, "home": self.home, "cfg": CFG, "problems": []}
+    def test_missing_jobs_file_is_quiet(self):
+        ns = {"os": os, "json": json, "home": self.home, "cfg": CFG, "problems": [], "spec": {}}
         exec(BLOCK, ns)
         self.assertEqual(ns["problems"], [])
+
+    def test_unreadable_jobs_file_is_reported(self):
+        with open(os.path.join(self.home, "cron", "jobs.json"), "w") as f:
+            f.write("{not json")
+        ns = {"os": os, "json": json, "home": self.home, "cfg": CFG, "problems": [], "spec": {}}
+        exec(BLOCK, ns)
+        self.assertEqual(len(ns["problems"]), 1)
+
+    def test_job_naming_monday_is_reported(self):
+        for toolsets in (["mcp-monday"], ["monday", "terminal"]):
+            out = self.problems([{"name": "x", "enabled_toolsets": toolsets}])
+            self.assertEqual(len(out), 1, toolsets)
+            self.assertIn("chat-only", out[0])
 
 
 if __name__ == "__main__":

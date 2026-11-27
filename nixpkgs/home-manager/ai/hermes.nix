@@ -122,8 +122,13 @@ let
   # ~/.local/state/inbox-monitor (see hermes/inbox-monitor/README.md).
   inboxMonitor = pkgs.runCommand "inbox-monitor" { } ''
     mkdir -p $out
-    cp ${../../../hermes/inbox-monitor}/{inbox_mcp.py,personal_mcp.py,monday_mcp.py,im,reminders.js,docs_text.js,fetch_gmail.py,deadman.py} $out/
+    cp ${../../../hermes/inbox-monitor}/{inbox_mcp.py,personal_mcp.py,monday_mcp.py,monday_preload.cjs,im,reminders.js,docs_text.js,fetch_gmail.py,deadman.py} $out/
+    # monday_mcp.py gets its paths here, never from the environment.
+    substituteInPlace $out/monday_mcp.py \
+      --replace-fail '@MONDAY_DIR@' '${mondayCurrent}' --replace-fail '@NODE@' '${pkgs.nodejs_22}/bin/node' \
+      --replace-fail '@PRELOAD@' "$out/monday_preload.cjs" --replace-fail '@WORKDIR@' "$out"
     chmod 0555 $out/inbox_mcp.py $out/personal_mcp.py $out/monday_mcp.py $out/im $out/fetch_gmail.py $out/deadman.py
+    chmod 0444 $out/monday_preload.cjs
     chmod 0444 $out/reminders.js $out/docs_text.js
   '';
   # July chat's read-only monday.com MCP server (hermes/inbox-monitor/monday_mcp.py):
@@ -134,7 +139,7 @@ let
   mondayLock = ../../../hermes/monday-mcp/package-lock.json;
   mondayRoot = "${home}/.local/share/hermes-monday-mcp";
   mondayDir = "${mondayRoot}/${builtins.substring 0 16 (builtins.hashFile "sha256" mondayLock)}";
-  mondayNode = "${share}/node/bin/node";
+  mondayCurrent = "${mondayRoot}/current";  # switched only after a successful install
   # The only tools Hermes registers (an allowlist, so a server that ignored its
   # read-only mode would still expose no write tool): 3.3.1's read-only tool list,
   # live-checked 2026-11-27, minus submit_bug_or_feature_request (it files reports
@@ -269,14 +274,15 @@ let
     # Gmail, Reminders in any list, GitHub PRs). No monitor bookkeeping in it.
     (eq [ "mcp_servers" "personal" ] (mcpServer "personal_mcp.py"))
     # monday.com for chat, read-only (owner's choice 2026-11-27: colleagues may read
-    # what he can see on monday). Never for cron jobs: platform_toolsets.cron stays
-    # [mcp-inbox].
+    # what he can see on monday). Not in platform_toolsets.cron ([mcp-inbox]); a job
+    # whose own list names no MCP server still gets it (Hermes' scheduler), which
+    # hermes-config-check reports (iso-docs-sync: left as is, owner's choice).
     (eq [ "mcp_servers" "monday" ] {
       command = "/usr/bin/python3";
       args = [ "-I" "${share}/code/monday_mcp.py" ];
-      env = { MONDAY_MCP_DIR = mondayDir; MONDAY_MCP_NODE = mondayNode; PATH = "/usr/bin:/bin"; };
+      env = { PATH = "/usr/bin:/bin"; };
       timeout = 120;
-      tools = { include = mondayTools; };
+      tools = { include = mondayTools; resources = false; prompts = false; };
     })
     # Naming servers makes a platform's list an allowlist: the monitor's inbox
     # server stays cron-only, chat keeps its preset plus the personal server
@@ -304,7 +310,9 @@ let
     (eq [ "approvals" "smart_policy" ] (lib.concatStringsSep " " [
       "Approve read-only code and docs exploration (reading, searching, listing, git log/diff/show)."
       "ESCALATE, never approve: sending data off this machine (curl/wget with a body or upload, scp, rsync, nc, webhooks);"
-      "reading secrets (security find-generic-password, pass show, ~/.ssh, .env files, cloud credentials);"
+      "reading secrets (security find-generic-password, pass show, ~/.ssh, .env files, cloud credentials, another"
+      "process's environment such as `ps e`, `ps eww`, `ps -E`, and running an MCP server script such as"
+      "monday_mcp.py, personal_mcp.py or inbox_mcp.py by hand);"
       "package or tool installs; git push, merge or tag; and anything that changes a cluster, cloud or database"
       "(kubectl apply/delete/edit/scale/patch/exec/rollout, helm, terraform apply, aws/gcloud writes, SQL writes)."
       # The owner's decision: July's task CLI runs without him (it enforces its own allowlist, cap and
@@ -411,7 +419,6 @@ in
     home.file = {
       ".local/bin/hermes-secrets".source = secretsHelper;
       ".local/share/hermes-inbox/code".source = inboxMonitor;
-      ".local/share/hermes-inbox/node".source = pkgs.nodejs_22;
       ".local/share/hermes-inbox/skills".source = skillsDir;
       ".local/share/hermes-inbox/chat-skills".source = chatSkillsDir;
     } // lib.listToAttrs (lib.imap0 (i: dir: lib.nameValuePair ".local/share/hermes-inbox/extra-skills/${toString i}" {
@@ -471,22 +478,38 @@ in
       };
     };
 
-    # The monday MCP package: installed once per lockfile, older installs removed.
+    # The monday MCP package: installed once per lockfile into its own folder
+    # (read-only afterwards), then `current` is switched to it; the previous
+    # install is kept, older ones removed. A failed install leaves `current` alone.
     home.activation.hermesMondayMcp = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
-      if [ -z "''${DRY_RUN_CMD:-}" ] && [ ! -f ${mondayDir}/.installed ]; then
+      if [ -z "''${DRY_RUN_CMD:-}" ]; then
         mkdir -p ${mondayRoot}
-        tmp=$(mktemp -d ${mondayRoot}/.new.XXXXXX)
-        cp ${../../../hermes/monday-mcp/package.json} "$tmp/package.json"
-        cp ${mondayLock} "$tmp/package-lock.json"
-        chmod u+w "$tmp"/package*.json
-        if (cd "$tmp" && PATH=${pkgs.nodejs_22}/bin:/usr/bin:/bin ${pkgs.nodejs_22}/bin/npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error); then
-          touch "$tmp/.installed"
-          rm -rf ${mondayDir}
-          mv "$tmp" ${mondayDir}
-          find ${mondayRoot} -mindepth 1 -maxdepth 1 ! -path ${mondayDir} -exec rm -rf {} +
-        else
-          rm -rf "$tmp"
-          warnEcho "hermes: monday MCP install failed (npm ci); July chat has no monday tools until the next rebuild"
+        if [ ! -f ${mondayDir}/.installed ]; then
+          tmp=$(mktemp -d ${mondayRoot}/.new.XXXXXX)
+          cp ${../../../hermes/monday-mcp/package.json} "$tmp/package.json"
+          cp ${mondayLock} "$tmp/package-lock.json"
+          chmod u+w "$tmp"/package*.json
+          if (cd "$tmp" && PATH=${pkgs.nodejs_22}/bin:/usr/bin:/bin ${pkgs.nodejs_22}/bin/npm ci --ignore-scripts \
+                --omit=dev --no-audit --no-fund --loglevel=error --userconfig ${pkgs.writeText "npmrc-user" ""} \
+                --globalconfig ${pkgs.writeText "npmrc-global" ""} \
+                --registry https://registry.npmjs.org/); then
+            touch "$tmp/.installed"
+            chmod -R a-w "$tmp"
+            [ -e ${mondayDir} ] && chmod -R u+w ${mondayDir} && rm -rf ${mondayDir}
+            mv "$tmp" ${mondayDir}
+          else
+            chmod -R u+w "$tmp"; rm -rf "$tmp"
+            warnEcho "hermes: monday MCP install failed (npm ci); July chat keeps the previous monday install, if any"
+          fi
+        fi
+        if [ -f ${mondayDir}/.installed ]; then
+          prev=$(readlink ${mondayCurrent} 2>/dev/null || true)
+          ln -sfhn ${mondayDir} ${mondayCurrent}
+          for d in ${mondayRoot}/* ${mondayRoot}/.new.*; do
+            [ -e "$d" ] || continue
+            case "$d" in ${mondayDir}|${mondayCurrent}|"$prev") continue ;; esac
+            chmod -R u+w "$d" 2>/dev/null; rm -rf "$d"
+          done
         fi
       fi
     '';

@@ -542,17 +542,29 @@ default plugins.
   next rebuild. Keeping `inbox` out of chat is tool-list hygiene, not a
   boundary: a chat turn's terminal can edit `config.yaml` or run
   `inbox_mcp.py` itself.
-- **monday in chat (read-only):** MCP server `monday` (`hermes/inbox-monitor/monday_mcp.py`), chat platforms
-  only (`mcp-monday`); config-check reports it if it ever resolves for cron, and reports any cron job whose own
-  toolsets name no MCP server (Hermes then gives it every server; `iso-docs-sync` is one, left as is by the
-  owner). The owner chose this on 2026-11-27 knowing colleagues can then read whatever he can see on monday.
-  The package is pinned by `hermes/monday-mcp/package-lock.json` and installed at activation with `npm ci
-  --ignore-scripts` (integrity-checked) into `~/.local/share/hermes-monday-mcp/<lock hash>`, run with Nix's
-  Node 22. Three layers keep it read-only: the server's read-only mode (`--read-only true` plus
-  `MONDAY_READONLYMODE`: its parser ignores a bare `--read-only`, found live), which registers only
-  READ-typed tools; `all_api_read` refusing mutations; and Hermes' `tools.include` allowlist of 30 read tools
-  (without `submit_bug_or_feature_request`). The token itself is full read-write. After changing the lockfile,
-  list the tools again (MCP `tools/list` through the wrapper) and update the allowlist in `hermes.nix`.
+- **monday in chat (read-only):** MCP server `monday` (`hermes/inbox-monitor/monday_mcp.py`), offered to every
+  chat surface that gets `mcp-personal` (Slack, CLI, TUI, ACP, the API server and webhooks), never to cron
+  through `platform_toolsets.cron`. The owner chose this on 2026-11-27 knowing colleagues can then read whatever
+  he can see on monday. The package is pinned by `hermes/monday-mcp/package-lock.json` and installed at
+  activation with `npm ci --ignore-scripts` (integrity-checked, an empty npmrc, the public registry) into
+  `~/.local/share/hermes-monday-mcp/<lock hash>`, made read-only, and `current` is switched to it only after a
+  successful install (the previous one is kept). It runs on Nix's Node 22.
+  - Read-only, three ways: the server's read-only API mode (`--read-only true` etc. plus the `MONDAY_*`
+    variables: its parser ignores a bare `--read-only`, found live) registers only READ tools; `all_api_read`
+    refuses a plain mutation; Hermes' `tools.include` allows 30 read tools (not
+    `submit_bug_or_feature_request`; resources and prompts off). After changing the lockfile, list the tools
+    again (MCP `tools/list` through the wrapper) and update the allowlist in `hermes.nix`.
+  - The token: the wrapper's paths are fixed at build time; it reads the Keychain itself and hands the token to
+    node on fd 3 (`monday_preload.cjs`), so it is not in argv, config.yaml or the exec environment (`ps eww`,
+    checked live). The server runs from a read-only store folder (no `.env` to load) with the API endpoint
+    pinned. The smart approver escalates reading other processes' environments and running MCP server scripts
+    by hand. The token itself is full read-write and chat terminals can still ask for the Keychain item
+    (escalated to the owner).
+  - Owner decisions (2026-11-27), against the reviewers' advice: keep `all_api_read` (a document with a query
+    and a mutation passes its own check, so only monday's server stops it; it can read the user's
+    email-to-board token), and leave the `iso-docs-sync` cron job as it is (its toolsets name no MCP server, so
+    Hermes gives it every server, monday included). `hermes-config-check` reports that job, any job naming
+    `monday`, and an unreadable `jobs.json`.
 - **Inbox monitor:** `hermes/inbox-monitor/` (code, generic skill, README).
   Everything personal (the owner's names, ids, lists, query templates, known
   not-tasks) is in `~/.local/state/inbox-monitor/config.json` (0600) and
