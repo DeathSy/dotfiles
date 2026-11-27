@@ -504,11 +504,11 @@ in
         fi
         if [ -f ${mondayDir}/.installed ]; then
           prev=$(readlink ${mondayCurrent} 2>/dev/null || true)
-          ln -sfhn ${mondayDir} ${mondayCurrent}
+          ln -sfn ${mondayDir} ${mondayCurrent}  # GNU and BSD ln both take -sfn (activation uses GNU coreutils)
           for d in ${mondayRoot}/* ${mondayRoot}/.new.*; do
             [ -e "$d" ] || continue
             case "$d" in ${mondayDir}|${mondayCurrent}|"$prev") continue ;; esac
-            chmod -R u+w "$d" 2>/dev/null; rm -rf "$d"
+            { chmod -R u+w "$d" && rm -rf "$d"; } 2>/dev/null || warnEcho "hermes: could not remove old monday MCP install $d"
           done
         fi
       fi
