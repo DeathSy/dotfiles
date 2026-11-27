@@ -62,7 +62,8 @@ MAX_PAGES = 100            # conversations.replies pages before owner-go gives u
 LABEL = "july-task=1"
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 MONDAY_RE = re.compile(r"^https://[a-z0-9-]+\.monday\.com/boards/\d+(?:/views/\d+)?/pulses/\d+$")
-GITHUB_REMOTE_RE = re.compile(r"github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+GITHUB_REMOTE_RE = re.compile(r"^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+                              r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$")
 LEDGER = "ledger.jsonl"      # every started task, kept for good: release notes find who asked (release_notes.py)
 CHANNEL_RE = re.compile(r"^[CDG][A-Z0-9]{6,}$")
 USER_RE = re.compile(r"^[UW][A-Z0-9]{6,}$")
@@ -1097,11 +1098,13 @@ def cmd_start(a):
         raise Fail("the task text looks like it contains a secret; remove it and try again")
     if len(text) > 8000:
         raise Fail("the task text is over 8000 characters; shorten it or point to a doc")
+    github = github_repo(top)  # outside the lock: it runs git
+    used = ledger_ids()
     with locked() as st:
         check_capacity(st, ctx["channel"], ctx["thread_ts"])
         for _ in range(20):
             name = f"july-{project}-{secrets.token_hex(2)}"
-            if name not in st["tasks"] and not hc_get(name):
+            if name not in st["tasks"] and name not in used and not hc_get(name):
                 break
         else:
             raise Fail("could not find a free terminal name")
@@ -1109,7 +1112,7 @@ def cmd_start(a):
                 "session_id": str(uuid.uuid4()), "address": None, "requester": ctx["actor"],
                 "requester_name": ctx["actor_name"], "channel": ctx["channel"], "thread_ts": ctx["thread_ts"],
                 "task": text, "state": "starting", "started_at": now(), "ended_at": None, "last_post_at": 0,
-                "notes": {}, "github": github_repo(top), "monday": monday}
+                "notes": {}, "github": github, "monday": monday}
         st["tasks"][name] = task
         record(task)
     try:
@@ -1202,12 +1205,32 @@ def github_repo(top):
 
 def record(task):
     """Append the task to the permanent ledger (ids only, no task text): the release-notes job reads it to find
-    who asked July for a PR's task and where."""
-    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
-    fd = os.open(os.path.join(STATE_DIR, LEDGER), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    with os.fdopen(fd, "a") as f:
-        f.write(json.dumps({k: task.get(k) for k in ("id", "project", "github", "requester", "channel", "thread_ts",
-                                                     "started_at", "monday")}) + "\n")
+    who asked July for a PR's task and where. A failed write only costs that task its release notes."""
+    try:
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(STATE_DIR, LEDGER), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps({k: task.get(k) for k in ("id", "project", "github", "requester", "channel",
+                                                         "thread_ts", "started_at", "monday")}) + "\n")
+    except OSError as e:
+        log(f"{task['id']}: could not write the task ledger ({e.__class__.__name__}); no release notes for it")
+
+
+def ledger_ids():
+    """Task ids ever used: a new task never reuses one, so a PR can't be credited to the wrong requester."""
+    ids = set()
+    try:
+        with open(os.path.join(STATE_DIR, LEDGER), errors="replace") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and isinstance(r.get("id"), str):
+                    ids.add(r["id"])
+    except OSError:
+        pass
+    return ids
 
 
 def git_toplevel(path):

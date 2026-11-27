@@ -72,6 +72,11 @@ class FakeIO:
     def now(self):
         return self.t
 
+    def keychain(self, account):
+        if getattr(self, "locked", False):
+            raise rn.EnvError("auth", "locked")
+        return "token"
+
     def kubectl(self, ctx, ns, kind):
         if self.kube_error:
             raise rn.EnvError(self.kube_error)
@@ -131,8 +136,15 @@ class FakeIO:
             return {"ok": True, "ts": f"{len(self.posts)}.0"}
         if method == "chat.getPermalink":
             return {"ok": True, "permalink": "https://slack/p" + kw["message_ts"]}
-        if method in ("conversations.history", "conversations.replies"):
-            return {"ok": True, "messages": [{"ts": "9.0", "metadata": p.get("metadata")} for p in self.posts]}
+        if method == "auth.test":
+            return {"ok": True, "bot_id": "BJULY"}
+        if method == "conversations.history":
+            return {"ok": True, "messages": [{"ts": "9.0", "bot_id": p.get("bot_id", "BJULY"), "metadata": p.get("metadata")}
+                                             for p in self.posts if p["channel"] == kw["channel"] and not p.get("thread_ts")]}
+        if method == "conversations.replies":
+            return {"ok": True, "messages": [{"ts": "9.0", "bot_id": p.get("bot_id", "BJULY"), "metadata": p.get("metadata")}
+                                             for p in self.posts if p["channel"] == kw["channel"]
+                                             and p.get("thread_ts") == kw["ts"]]}
         raise AssertionError(method)
 
 
@@ -844,7 +856,8 @@ class JulyTasks(Base):
         st = self.state()
         self.assertEqual([n["status"] for n in st["outbox"].values()], ["claimed"])
         self.io.slack_fail = None
-        self.io.posts.append({"channel": "C0123456789", "metadata": {"event_type": "july_release_note",
+        self.io.posts.append({"channel": "C0123456789", "thread_ts": "1790000000.123456",
+                              "metadata": {"event_type": "july_release_note",
                                                                      "event_payload": {"key": list(st["outbox"])[0]}}})
         self.run_once()
         self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["sent"])
@@ -865,6 +878,124 @@ class JulyTasks(Base):
         self.io.monday_fail = True
         self.run_once()
         self.assertEqual(len(self.thread_posts()), 1)
+
+    # T5 review cases
+    def test_two_task_ids_in_one_pr(self):
+        self.io.bodies[7] = f"july-task: {self.TID}\njuly-task: july-saas-cd34\n"
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_repo_mismatch(self):
+        with open(self.ledger, "w"):
+            pass
+        self.write_task(requester=ALICE, github="org/other")
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_branch_needs_a_delimiter(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head=f"july/{self.TID}9-x")]
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_malformed_ledger_lines_are_skipped(self):
+        with open(self.ledger, "ab") as f:
+            f.write(b'{"id": ["x"]}\n\xff\xfe not json\n{"id": "july-x-1", "started_at": "soon"}\n')
+        self.deploy()
+        self.assertEqual(len(self.thread_posts()), 1)
+
+    def test_reused_task_id_gets_no_thread_note(self):
+        self.write_task(requester=BOB)
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+        self.assertIn("used twice", self.notes_to(OWNER)[-1]["text"])
+
+    def test_requester_allowed_but_not_mapped(self):
+        self.cfg["allowed_slack_ids"].append("UNOMAP")
+        with open(self.ledger, "w"):
+            pass
+        self.write_task(requester="UNOMAP")
+        self.deploy()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_record_changed_before_send(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        r.deliver = lambda: None
+        r.main()
+        self.io.t += 600
+        with open(self.ledger, "w"):
+            pass
+        self.write_task(requester=BOB)
+        self.run_once()
+        self.assertEqual(self.thread_posts(), [])
+
+    def test_failed_thread_note_falls_back_to_the_monday_dm(self):
+        self.io.bodies[7] += "monday: https://acme.monday.com/boards/10/pulses/500\n"   # Alice's card too
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: ({"ok": False, "error": "is_archived"}
+                                         if m == "chat.postMessage" and kw.get("thread_ts") else real(m, **kw))
+        self.deploy()
+        self.io.slack = real
+        self.run_once()
+        self.assertEqual(self.thread_posts(), [])
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_sent_thread_note_covers_the_monday_dm(self):
+        self.io.bodies[7] += "monday: https://acme.monday.com/boards/10/pulses/500\n"
+        self.deploy()
+        self.run_once()
+        self.assertEqual(len(self.thread_posts()), 1)
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_locked_keychain_fails_before_the_claim(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.io.locked = True
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["pending"])
+        self.io.locked = False
+        self.run_once()
+        self.assertEqual(len(self.thread_posts()), 1)
+
+    def test_owner_copy_failure_is_reported(self):
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: ({"ok": False, "error": "x"}
+                                         if m == "chat.postMessage" and kw.get("text", "").startswith("สำเนา")
+                                         else real(m, **kw))
+        self.deploy()
+        self.assertEqual(len(self.thread_posts()), 1)
+        self.assertIn("didn't reach you", self.notes_to(OWNER)[-1]["text"])
+
+    def test_reverted_pr_is_not_the_headline(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head=f"july/{self.TID}-a", title="First"),
+                                   pr(6, SHA["b"], head=f"july/{self.TID}-b", title="Second")]
+        self.io.bodies[6] = self.io.bodies[7]
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        r.deliver = lambda: None
+        r.main()
+        r.reverts("org/svc", {9: pr(9, SHA["c"], title='Revert "x"', body="Reverts org/svc#6")}, "qa")
+        r.st.save()
+        self.io.t += 600
+        self.run_once()
+        posts = self.thread_posts()
+        self.assertEqual(len(posts), 1)
+        self.assertIn("แล้ว: First", posts[0]["text"])
+        self.assertNotIn("Second", posts[0]["text"])
+
+    def test_recovery_ignores_another_apps_message(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.io.slack_fail = "transient"
+        self.run_once()
+        self.io.slack_fail = None
+        nid = list(self.state()["outbox"])[0]
+        self.io.posts.append({"channel": "C0123456789", "thread_ts": "1790000000.123456", "bot_id": "BOTHER",
+                              "metadata": {"event_type": "july_release_note", "event_payload": {"key": nid}}})
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["claimed"])
 
 
 class SlackIO(unittest.TestCase):

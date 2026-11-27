@@ -40,7 +40,8 @@ SEMVER = re.compile(r"^v?\d+(?:\.\d+){1,3}$")
 SHA_TAG = re.compile(r"^([0-9a-f]{7,40})(?:-(?:manual|\d{4,8}))?$")
 PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)(?![\d])")
 REVERT = re.compile(r'^Revert "(.+)"$')
-JULY_LINE = re.compile(r"^july-task:\s*(july-[a-z0-9-]+)\s*$", re.M)
+JULY_LINE = re.compile(r"^july-task:[ \t]*(july-[A-Za-z0-9_.-]+)[ \t]*$", re.M)
+TASK_ID = re.compile(r"^july-[A-Za-z0-9_.-]{1,80}$")
 CHANNEL_RE = re.compile(r"^[CDG][A-Z0-9]{6,15}$")
 THREAD_RE = re.compile(r"^\d{9,11}\.\d{6}$")
 LONG_LIVED = {"main", "master", "develop", "dev", "staging"}
@@ -300,20 +301,30 @@ class Run:
     @staticmethod
     def load_ledger(path):
         """July's task ledger (july_task.py): task id -> {requester, channel, thread_ts, github, started_at, monday}."""
-        out = {}
+        out, dup = {}, set()
         if not path:
             return out
+        def good(r):
+            return (isinstance(r, dict) and isinstance(r.get("id"), str) and TASK_ID.match(r["id"])
+                    and all(isinstance(r.get(k), str) for k in ("requester", "channel", "thread_ts", "github"))
+                    and isinstance(r.get("started_at"), (int, float)) and not isinstance(r.get("started_at"), bool)
+                    and (r.get("monday") is None or isinstance(r.get("monday"), str)))
         try:
-            with open(path) as f:
+            with open(path, errors="replace") as f:
                 for line in f:
                     try:
                         r = json.loads(line)
                     except ValueError:
                         continue
-                    if isinstance(r, dict) and r.get("id"):
-                        out[r["id"]] = r
-        except FileNotFoundError:
+                    if not good(r):
+                        continue
+                    if r["id"] in out:
+                        dup.add(r["id"])  # an id used twice can't tell which task a PR belongs to
+                    out[r["id"]] = r
+        except (FileNotFoundError, OSError):
             pass
+        for i in dup:
+            out[i] = {"id": i, "duplicate": True}
         return out
 
     def gh_login(self):
@@ -673,15 +684,18 @@ class Run:
             why = "names several July tasks"
         elif rec is None:
             why = f"names July task {tid}, which July never started"
-        elif not head.startswith(f"july/{tid}"):
+        elif rec.get("duplicate"):
+            why = f"names July task {tid}, an id July used twice"
+        elif head != f"july/{tid}" and not head.startswith(f"july/{tid}-"):
             why = f"isn't on the task's branch (july/{tid}-…)"
         elif (rec.get("github") or "") != repo.lower():
             why = "is in another repo than the task"
         elif (ts(pr.get("created_at")) or 0) < (rec.get("started_at") or 0):
             why = "was opened before the task started"
-        elif ((pr.get("user") or {}).get("login") or "").lower() != self.gh_login():
+        elif not self.gh_login() or ((pr.get("user") or {}).get("login") or "").lower() != self.gh_login():
             why = "wasn't opened by the owner's GitHub account"
-        elif rec.get("requester") not in self.allowed or not CHANNEL_RE.match(rec.get("channel") or "") \
+        elif rec.get("requester") not in self.allowed or rec.get("requester") not in self.by_slack \
+                or not CHANNEL_RE.match(rec.get("channel") or "") \
                 or not THREAD_RE.match(rec.get("thread_ts") or ""):
             why = "has a task record July can't reply to"
         if why:
@@ -804,27 +818,29 @@ class Run:
             self.s["outbox"][nid] = note
             return nid, note
 
-        thread_people = {}  # PR number -> Slack ids told in a task thread
+        thread_people = {}  # PR number -> {Slack id: thread note id}
         for tid, (rec, plist) in per_task.items():
             fresh = fresh_prs(f"july:{tid}", plist)
             if fresh:
-                add(f"july:{tid}", fresh, kind="thread", task=tid, to=rec["requester"], channel=rec["channel"],
-                    thread_ts=rec["thread_ts"], name=one_line(fresh[0]["title"], 150))
-            for p in plist:
-                thread_people.setdefault(p["number"], set()).add(rec["requester"])
+                tnid, _ = add(f"july:{tid}", fresh, kind="thread", task=tid, to=rec["requester"],
+                              channel=rec["channel"], thread_ts=rec["thread_ts"])
+                for p in fresh:
+                    thread_people.setdefault(p["number"], {})[rec["requester"]] = tnid
         for item, plist in per_item.items():
             info = infos.get(item)
             creator = (self.by_monday.get(str((info or {}).get("creator_id"))) or {}).get("slack")
-            plist = [p for p in plist if creator not in thread_people.get(p["number"], set())]  # same person: one note
             fresh = fresh_prs(item, plist)
             if not fresh:
                 continue
+            # same person as a task thread note: this DM stands by and goes out only if the thread note doesn't
+            standby = sorted({thread_people[p["number"]][creator] for p in fresh
+                              if creator in thread_people.get(p["number"], {})})
             if not info or info.get("state") != "active":
                 nid, _ = add(item, fresh, status="skipped", reason="monday item not found or not active")
                 self.report(f"skip:{nid}", f"{repo}: monday item {item} is gone or archived; no note.")
             else:
                 add(item, fresh, name=one_line(info["name"], 150), board=str(info["board"]["id"]),
-                    creator=str(info["creator_id"]))
+                    creator=str(info["creator_id"]), **({"standby": standby} if standby else {}))
         self.s["slots"][key] = new
 
     def rollback(self, key, obs, prev, sha):
@@ -834,6 +850,18 @@ class Run:
         self.report(f"rollback:{key}:{sha}", f"{key}: rolled back from {prev['shown']} to {sha[:7]}.{extra}")
 
     # sending ----------------------------------------------------------------------------------------------
+    @staticmethod
+    def title(n):
+        if n.get("kind") == "thread":
+            return n["prs"][0]["title"] if n.get("prs") else n["item"]
+        return n.get("name") or n["item"]
+
+    def bot_id(self):
+        if not hasattr(self, "_bot_id"):
+            r = self.io.slack("auth.test")
+            self._bot_id = r.get("bot_id") if r.get("ok") else None
+        return self._bot_id
+
     def recipient(self, note):
         if note.get("kind") == "thread":
             p = self.by_slack.get(note.get("to") or "")
@@ -845,11 +873,15 @@ class Run:
 
     def message(self, note, late):
         env = ENV_LABEL.get(note["env"], note["env"].upper())
-        head = f"🚀 ปล่อยขึ้น {env} แล้ว: {note['name']}" + (" (แจ้งช้า)" if late else "")
+        name = note["prs"][0]["title"] if note.get("kind") == "thread" else note["name"]
+        head = f"🚀 ปล่อยขึ้น {env} แล้ว: {name}" + (" (แจ้งช้า)" if late else "")
         parts = [("t", head + "\n"), ("t", f"เวอร์ชัน: {note['shown']} ({note['service']})\n")]
         if note.get("kind") == "thread":
             item_url = (self.ledger.get(note.get("task")) or {}).get("monday") or ""
-            if urllib.parse.urlparse(item_url).hostname != f"{self.account}.monday.com":
+            m = re.match(rf"^https://{re.escape(self.account)}\.monday\.com/boards/(\d+)(?:/views/\d+)?/pulses/\d+$", item_url)
+            imgs = (self.cfg["projects"].get(note["project"]) or {}).get("images") or {}
+            boards = {str(b) for i in imgs.values() if i.get("repo") == note["repo"] for b in i.get("boards", [])}
+            if not m or m.group(1) not in boards:
                 item_url = ""
         else:
             item_url = f"https://{self.account}.monday.com/boards/{note['board']}/pulses/{note['item']}"
@@ -911,11 +943,19 @@ class Run:
         if reopen:  # its revision isn't running: the same PRs may be announced if they ship again
             for p in n["prs"]:
                 self.s["noted"].pop(f"{n['item']}|{n['env']}|{n['repo']}|{p['n']}", None)
-        self.report(f"skip:{nid}", f"Not sent ({why}): {n.get('name', n['item'])} ({n['env']}).")
+        self.report(f"skip:{nid}", f"Not sent ({why}): {self.title(n)} ({n['env']}).")
         self.st.ledger(at=self.io.now(), id=nid, status="skipped", item=n["item"], env=n["env"], repo=n["repo"])
 
     def deliver_one(self, nid, n, infos, sent_hour):
         now = self.io.now()
+        if n.get("standby"):
+            states = {(self.s["outbox"].get(t) or {}).get("status") for t in n["standby"]}
+            if states & {"sent", "unknown", "dry"}:
+                n.update(status="covered", reason="the same person got it in the task thread")
+                return
+            if states & {"pending", "held", "claimed"}:
+                return  # wait for the thread note
+            # the thread note failed or was skipped: send this DM instead
         mode = env_mode(self.cfg, n["project"], n["env"])
         info = infos.get(n["item"])
         person = self.recipient(n)
@@ -932,7 +972,7 @@ class Run:
                     n["to"], n["channel"], n["thread_ts"]):
                 why = "its July task record changed or is gone"
             elif person is None:
-                why = "the person who asked isn't allowed any more"
+                why = "the person who asked isn't allowed or mapped any more"
         elif not info or info.get("state") != "active":
             why = "the monday item is gone or archived"
         elif str(info["creator_id"]) != n["creator"] or str(info["board"]["id"]) != n["board"]:
@@ -940,18 +980,18 @@ class Run:
         elif n["board"] not in boards:
             why = "the item's board is not allowed for this repo"
         elif person is None:
-            why = "its creator isn't in the people map or isn't allowed"
+            why = "its recipient isn't in the people map or isn't allowed"
         if why:
             return self.skip(nid, n, why)
         if self.observed.get(n["slot"]) is None:
             if f"{n['project']}/{n['env']}" not in self.env_ok or n["slot"].rsplit("/", 1)[0] in self.present:
-                self.age(f"wait:{nid}", f"wait:{nid}", f"Still waiting to send {n['name']} ({n['env']}): its "
+                self.age(f"wait:{nid}", f"wait:{nid}", f"Still waiting to send {self.title(n)} ({n['env']}): its "
                                                        "service hasn't settled or can't be read.")
                 return  # env unreadable, or the Deployment is mid-rollout: wait
             return self.skip(nid, n, "the service is no longer running", reopen=True)
         cur_sha = self.resolved.get(n["slot"])
         if cur_sha is None:
-            self.age(f"wait:{nid}", f"wait:{nid}", f"Still waiting to send {n['name']} ({n['env']}): the running "
+            self.age(f"wait:{nid}", f"wait:{nid}", f"Still waiting to send {self.title(n)} ({n['env']}): the running "
                                                    "image can't be matched to a commit.")
             return  # this run couldn't tell which commit runs: wait
         if cur_sha != n["sha"] and self.compare_status(n["repo"], n["sha"], cur_sha) != "ahead":
@@ -960,8 +1000,10 @@ class Run:
         text, blocks, plain = self.message(n, late)
         if n["mode"] == "dry":
             n.update(status="dry")
-            where = f"reply in {person['name']}'s July thread (and copy you)" if n.get("kind") == "thread" \
-                else f"send to {person['name']}"
+            if n.get("kind") == "thread":
+                where = f"reply in {person['name']}'s July thread" + (" (and copy you)" if n["to"] != self.owner else "")
+            else:
+                where = f"send to {person['name']}"
             self.lines.append([None, f"[dry run] would {where}:\n{plain}"])
             self.st.ledger(at=now, id=nid, status="dry", item=n["item"], env=n["env"], repo=n["repo"], to=person["slack"])
             return
@@ -969,7 +1011,7 @@ class Run:
         limits = self.cfg.get("limits", {})
         if len(sent_hour) >= limits.get("per_hour", 20) or len(mine) >= limits.get("per_recipient_hour", 5):
             if n["status"] != "held":
-                self.report(f"held:{nid}", f"Held by the rate limit: {n['name']} ({n['env']}) for {person['name']}.")
+                self.report(f"held:{nid}", f"Held by the rate limit: {self.title(n)} ({n['env']}) for {person['name']}.")
             n["status"] = "held"
             return
         self.send(nid, n, person, text, blocks)
@@ -977,6 +1019,7 @@ class Run:
 
     def send(self, nid, n, person, text, blocks):
         if n.get("kind") == "thread":
+            self.io.keychain("slack-bot-token")  # a locked Keychain must fail before the claim, not after
             channel = n["channel"]  # the thread where the task was asked for
         else:
             try:
@@ -1023,7 +1066,7 @@ class Run:
         p = self.by_slack.get(n["to"], {})
         if n.get("kind") == "thread" and n["to"] != self.owner:
             self.copy_to_owner(n, p.get("name", n["to"]), link)
-        self.lines.append([None, f"Sent to {p.get('name', n['to'])}: {n['name']} ({n['env']}) {link or ''}".rstrip()])
+        self.lines.append([None, f"Sent to {p.get('name', n['to'])}: {self.title(n)} ({n['env']}) {link or ''}".rstrip()])
         self.st.ledger(at=self.io.now(), id=nid, status="sent", item=n["item"], env=n["env"], repo=n["repo"],
                        to=n["to"])
 
@@ -1053,18 +1096,19 @@ class Run:
                                       include_all_metadata="true", limit="200", cursor=cursor)
             except Transient:
                 return self.age(f"recover:{nid}", f"recover:{nid}", f"Still can't check whether a note reached "
-                                f"its recipient ({n.get('name', n['item'])}, {n['env']}); July's DM history is unreadable.")
+                                f"its recipient ({self.title(n)}, {n['env']}); the DM or thread history is unreadable.")
             if r.get("error") in ("ratelimited", "service_unavailable", "internal_error", "fatal_error",
                                   "request_timeout"):
                 return self.age(f"recover:{nid}", f"recover:{nid}", f"Still can't check whether a note reached "
-                                f"its recipient ({n.get('name', n['item'])}, {n['env']}); Slack keeps refusing.")
+                                f"its recipient ({self.title(n)}, {n['env']}); Slack keeps refusing.")
             if not r.get("ok"):
-                self.report(f"history:{r.get('error')}", f"Can't read July's DMs to check sent notes "
+                self.report(f"history:{r.get('error')}", f"Can't read July's DMs or task threads to check sent notes "
                                                           f"({r.get('error')}); check the bot's im:history scope.")
                 break
             for m in r.get("messages", []):
                 md = m.get("metadata") or {}
-                if md.get("event_type") == "july_release_note" and (md.get("event_payload") or {}).get("key") == nid:
+                if (md.get("event_type") == "july_release_note" and (md.get("event_payload") or {}).get("key") == nid
+                        and m.get("bot_id") and m.get("bot_id") == self.bot_id()):
                     self.clear_age(f"recover:{nid}")
                     self.mark_sent(nid, n, m["ts"])
                     return
@@ -1076,7 +1120,7 @@ class Run:
             n.update(status="unknown")
             p = self.by_slack.get(n["to"], {})
             self.report(f"unknown:{nid}", f"Unknown whether the note reached {p.get('name', n['to'])}: "
-                                          f"{n['name']} ({n['env']}). Check July's DM with them.")
+                                          f"{self.title(n)} ({n['env']}). Check July's DM or the task thread.")
 
     # run --------------------------------------------------------------------------------------------------
     def forget_removed(self):

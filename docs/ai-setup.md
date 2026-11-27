@@ -1241,7 +1241,10 @@ the private overlay (`dotfiles.ai.releaseNotes`).
   where the task was asked (the requester must be the owner or a colleague),
   and the owner gets a copy by DM unless he asked himself. If the PR also links
   a monday item whose creator is someone else, that person gets the usual DM;
-  if it's the same person, the thread note is the only one. Accepted risk: a
+  if it's the same person, the DM stands by and goes out only if the thread
+  note fails or is skipped. Task ids are never reused (the ledger is checked at
+  start; an id that appears twice binds nothing). Owner decision (2026-11-27):
+  threads in Slack Connect channels get the reply too. Accepted risk: a
   chat terminal could append to the ledger, but the PR checks above and the
   allowlist still apply and the text is the fixed template.
 - **Recipient:** the item's creator via the people map (monday id -> Slack id),
