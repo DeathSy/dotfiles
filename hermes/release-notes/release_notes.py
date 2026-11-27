@@ -178,6 +178,10 @@ class IO:
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
                 return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 429:  # Slack's rate limit: the call was refused, nothing was posted
+                return {"ok": False, "error": "ratelimited"}
+            raise Transient(f"Slack {method} failed (HTTP {e.code})")
         except (OSError, ValueError) as e:
             raise Transient(f"Slack {method} failed ({e.__class__.__name__})")
 
@@ -280,6 +284,7 @@ class Run:
         self.account = cfg["monday_account"]
         self.lines = []          # summary lines for the owner
         self.staged = {}         # condition keys of this run's lines; marked reported once the summary is posted
+        self.keyed = set()       # lines that report() re-creates by itself if the summary fails
         self.observed = {}       # slot key -> observation, this run
         self.present = set()     # project/env/ns/deployment seen in a successful listing (settled or not)
         self.synced = False      # monday index refreshed this run
@@ -296,6 +301,7 @@ class Run:
             if key in self.staged or last and (repeat is None or self.io.now() - last < repeat):
                 return
             self.staged[key] = self.io.now()
+            self.keyed.add(text)
         self.lines.append(text)
 
     def age(self, key, first_key, text):
@@ -518,7 +524,7 @@ class Run:
             while t in target and target[t] is not None and t not in seen:
                 seen.add(t)
                 t, depth = target[t], depth + 1
-            if t is None or t in seen:
+            if t is None or t in seen or target.get(t, 0) is None:
                 self.report(f"revert:{repo}#{n}", f"{repo}#{n}: revert chain loops or is unclear; no note for it.")
                 continue
             root_reverted = depth % 2 == 1
@@ -591,6 +597,8 @@ class Run:
             since = synced.get(b)
             newest, seen, complete = since, set(), False
             for page in range(1, MONDAY_PAGES + 1):
+                if self.out_of_time():
+                    raise Transient("out of time while reading monday")
                 bd = self.io.monday(q, {"b": [b], "p": page})["boards"]
                 ups = bd[0]["updates"] if bd else []
                 for u in ups:
@@ -787,8 +795,10 @@ class Run:
             infos = None  # couldn't check: nothing is skipped or sent this run, claims are still recovered
         now = self.io.now()
         def recent(n):
-            if n["status"] in ("claimed", "unknown"):
+            if n["status"] == "claimed":
                 return True  # unresolved: always counts
+            if n["status"] == "unknown":
+                return now - n.get("claimed_at", 0) < CLAIM_UNKNOWN + HOUR
             return n["status"] == "sent" and now - float(n.get("ts") or 0) < HOUR
         sent_hour = [n for n in out.values() if recent(n)]
         for nid, n in sorted(out.items(), key=lambda kv: kv[1]["created"]):
@@ -840,10 +850,14 @@ class Run:
             return self.skip(nid, n, why)
         if self.observed.get(n["slot"]) is None:
             if f"{n['project']}/{n['env']}" not in self.env_ok or n["slot"].rsplit("/", 1)[0] in self.present:
+                self.age(f"wait:{nid}", f"wait:{nid}", f"Still waiting to send {n['name']} ({n['env']}): its "
+                                                       "service hasn't settled or can't be read.")
                 return  # env unreadable, or the Deployment is mid-rollout: wait
             return self.skip(nid, n, "the service is no longer running", reopen=True)
         cur_sha = self.resolved.get(n["slot"])
         if cur_sha is None:
+            self.age(f"wait:{nid}", f"wait:{nid}", f"Still waiting to send {n['name']} ({n['env']}): the running "
+                                                   "image can't be matched to a commit.")
             return  # this run couldn't tell which commit runs: wait
         if cur_sha != n["sha"] and self.compare_status(n["repo"], n["sha"], cur_sha) != "ahead":
             return self.skip(nid, n, "rolled back before it was sent", reopen=True)
@@ -884,10 +898,11 @@ class Run:
             return  # ambiguous: recover() looks for it next run
         if r.get("ok"):
             self.mark_sent(nid, n, r["ts"])
-        elif r.get("error") in ("ratelimited", "internal_error", "fatal_error", "service_unavailable",
-                                "request_timeout"):
-            n.update(status="pending")  # Slack said no for now: definitely not posted, try again next run
+        elif r.get("error") in ("ratelimited", "service_unavailable"):
+            n.update(status="pending")  # refused for now, nothing was posted: try again next run
             n.pop("claimed_at", None)
+        elif r.get("error") in ("internal_error", "fatal_error", "request_timeout"):
+            return  # may have been posted after all: recover() decides from the DM history
         else:
             n.update(status="failed", reason=r.get("error"))
             self.report(f"failed:{nid}", f"Slack refused the note for {person['name']} ({r.get('error')}).")
@@ -915,7 +930,9 @@ class Run:
             except Transient:
                 return
             if not r.get("ok"):
-                return
+                self.report(f"history:{r.get('error')}", f"Can't read July's DMs to check sent notes "
+                                                          f"({r.get('error')}); check the bot's im:history scope.")
+                break
             for m in r.get("messages", []):
                 md = m.get("metadata") or {}
                 if md.get("event_type") == "july_release_note" and (md.get("event_payload") or {}).get("key") == nid:
@@ -948,11 +965,23 @@ class Run:
                             if n["status"] in ("pending", "held", "claimed") or now - n["created"] < 30 * 24 * HOUR}
         self.s["noted"] = {k: t for k, t in self.s["noted"].items() if now - t < 365 * 24 * HOUR}
         self.s["reported"] = {k: t for k, t in self.s["reported"].items() if now - t < 90 * 24 * HOUR}
+        self.s["open"] = {k: t for k, t in self.s["open"].items() if now - t < 30 * 24 * HOUR}
 
     def main(self):
         cfg = self.cfg
         self.forget_removed()
         self.prune()
+        # one monday read per run, for every board of every project that has an env on
+        boards = {b for pr, p in cfg["projects"].items() if any(env_mode(cfg, pr, e) for e in (p.get("envs") or {}))
+                  for i in (p.get("images") or {}).values() for b in i.get("boards", [])}
+        monday_ok = True
+        try:
+            if boards:
+                self.sync_monday(boards)
+            self.clear_age("monday")
+        except (Transient, EnvError) as e:
+            monday_ok = False
+            self.age("monday:stuck", "monday", f"monday reads keep failing ({e}).")
         for project, p in sorted(cfg["projects"].items()):
             for env, ecfg in sorted((p.get("envs") or {}).items()):
                 penv = f"{project}/{env}"
@@ -980,13 +1009,8 @@ class Run:
                 self.clear_age(f"env:{penv}")
                 self.env_ok.add(penv)
                 self.observed.update(obs)
-                boards = {b for i in images.values() for b in i.get("boards", [])}
-                try:
-                    if boards:
-                        self.sync_monday(boards)
-                except (Transient, EnvError) as e:
-                    self.age(f"monday:{penv}", f"monday:{penv}", f"monday reads keep failing ({e}).")
-                    continue
+                if not monday_ok:
+                    continue  # without the task index nothing can be matched; redo next run
                 for key, o in sorted(obs.items()):
                     if self.out_of_time():
                         break
@@ -1015,9 +1039,12 @@ class Run:
         metric(self.s["last_ok_at"])
 
     def summary(self):
-        if not self.lines:
+        lines = (self.s.get("unsent_lines") or []) + self.lines
+        if not lines:
             return
-        text = "Release notes:\n" + "\n".join(f"• {slack_escape(l)}" for l in self.lines)
+        if len(lines) > 100:
+            lines = lines[:50] + [f"… {len(lines) - 100} more lines left out …"] + lines[-50:]
+        text = "Release notes:\n" + "\n".join(f"• {slack_escape(l)}" for l in lines)
         try:
             ch = self.io.slack("conversations.open", users=self.owner)
             r = self.io.slack("chat.postMessage", channel=ch["channel"]["id"], text=text[:39000],
@@ -1026,7 +1053,9 @@ class Run:
             r = {"ok": False, "error": str(e)}
         if r.get("ok"):
             self.s["reported"].update(self.staged)
+            self.s["unsent_lines"] = []
         else:
+            self.s["unsent_lines"] = [l for l in lines if l not in self.keyed][-200:]
             print(f"release-notes: owner summary not sent ({r.get('error')}); its conditions are reported again")
 
 

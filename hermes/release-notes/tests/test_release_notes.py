@@ -661,6 +661,63 @@ class Review(Base):
         self.run_once()
         self.assertEqual(self.notes_to(ALICE), [])        # held: the unknown claim still counts
 
+    # fix re-review cases
+    def test_two_projects_sync_every_board(self):
+        self.cfg["projects"]["aaa"] = {"envs": {"qa": {"context": "ctx", "namespaces": ["other"], "aws_profile": "p",
+                                                       "aws_region": "r"}},
+                                       "images": {"zzz": {"repo": "org/zzz", "boards": [20]}}}
+        self.io.bodies[7] = ""
+        self.io.updates[10] = [{"id": "u1", "item_id": "500", "creator_id": "1", "created_at": "2027-01-01",
+                                "text_body": "https://github.com/org/svc/pull/7", "body": ""}]
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_fatal_error_post_stays_claimed(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: {"ok": False, "error": "fatal_error"} if m == "chat.postMessage" else real(m, **kw)
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["claimed"])
+
+    def test_failed_summary_keeps_dry_previews(self):
+        self.cfg["dry_run"] = True
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: {"ok": False, "error": "x"} if m == "chat.postMessage" else real(m, **kw)
+        self.run_once()
+        self.io.slack = real
+        self.run_once()
+        self.assertIn("would send to Alice", self.notes_to(OWNER)[-1]["text"])
+        self.run_once()
+        self.assertEqual(sum("would send" in p["text"] for p in self.notes_to(OWNER)), 1)
+
+    def test_chain_through_ambiguous_revert_touches_nothing(self):
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        prs = {5: pr(5, SHA["b"], title='Revert "fix typo"'),          # ambiguous: no unique original
+               6: pr(6, SHA["c"], title="x", body="Reverts org/svc#5"),
+               8: pr(8, SHA["d"], title="y", body="Reverts org/svc#6")}
+        drop = r.reverts("org/svc", prs, "qa")
+        self.assertEqual(drop, {5, 6, 8})
+
+
+class SlackIO(unittest.TestCase):
+    def test_http_429_is_ratelimited(self):
+        import urllib.error, urllib.request
+        io = rn.IO({})
+        io._tokens["slack-bot-token"] = "x"
+        real = urllib.request.urlopen
+        def boom(*a, **k):
+            raise urllib.error.HTTPError("u", 429, "Too Many Requests", {}, None)
+        urllib.request.urlopen = boom
+        try:
+            self.assertEqual(io.slack("chat.postMessage", channel="D", text="t"), {"ok": False, "error": "ratelimited"})
+        finally:
+            urllib.request.urlopen = real
+
 
 class Static(unittest.TestCase):
     def test_every_query_is_read_only(self):

@@ -1214,7 +1214,12 @@ the private overlay (`dotfiles.ai.releaseNotes`).
   reverts cancel their original (GitHub's `Reverts owner/repo#N` body ref, or a
   unique title; a revert of a revert brings it back). A rollback or a jump to
   an unrelated commit is reported, not announced. Squashed sub-PRs and
-  cherry-picks are not seen.
+  cherry-picks are not seen. Known revert gaps (rare, fail toward a missing or
+  extra note): a revert plus its re-revert in one deploy when the original
+  shipped earlier leaves the original's queued note cancelled; a plain `git
+  revert` of a plain revert still drops the PR, and one aimed at an earlier
+  deploy doesn't cancel that deploy's queued note; image volumes pinned as
+  `tag@digest` trust the tag.
 - **PR -> task:** the PR description as it was at merge time
   (`userContentEdits`). A `monday: <url>` line wins; otherwise exactly one
   monday item link. Otherwise one update on an allowed board that contains the
