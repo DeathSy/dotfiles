@@ -1224,7 +1224,7 @@ def ledger_ids():
             for line in f:
                 try:
                     r = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
                 if isinstance(r, dict) and isinstance(r.get("id"), str):
                     ids.add(r["id"])

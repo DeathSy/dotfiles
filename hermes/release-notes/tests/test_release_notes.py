@@ -997,6 +997,35 @@ class JulyTasks(Base):
         self.run_once()
         self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["claimed"])
 
+    def test_card_with_a_task_pr_and_an_ordinary_pr(self):
+        self.io.bodies[7] += "monday: https://acme.monday.com/boards/10/pulses/500\n"     # Alice's task + card
+        self.io.pulls[SHA["b"]].append(pr(8, SHA["b"], title="Ordinary"))
+        self.io.bodies[8] = "monday: https://acme.monday.com/boards/10/pulses/500\n"      # same card, no task
+        self.deploy()
+        self.run_once()
+        self.assertEqual(len(self.thread_posts()), 1)
+        dms = self.notes_to(ALICE)
+        self.assertEqual(len(dms), 1)
+        self.assertIn("/pull/8", dms[0]["text"])
+        self.assertNotIn("/pull/7", dms[0]["text"])
+
+    def test_crlf_pr_body(self):
+        self.io.bodies[7] = f"Adds a banner\r\njuly-task: {self.TID}\r\n"
+        self.deploy()
+        self.assertEqual(len(self.thread_posts()), 1)
+
+    def test_recovery_waits_when_auth_test_fails(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.io.slack_fail = "transient"
+        self.run_once()
+        self.io.slack_fail = None
+        self.io.t += 2 * 3600
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: {"ok": False, "error": "ratelimited"} if m == "auth.test" else real(m, **kw)
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["claimed"])
+
 
 class SlackIO(unittest.TestCase):
     def test_http_429_is_ratelimited(self):

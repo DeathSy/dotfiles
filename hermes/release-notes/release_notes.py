@@ -314,7 +314,7 @@ class Run:
                 for line in f:
                     try:
                         r = json.loads(line)
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         continue
                     if not good(r):
                         continue
@@ -605,12 +605,12 @@ class Run:
         merged, edited = ts(pr["mergedAt"]), ts(pr.get("lastEditedAt"))
         author = ((pr.get("author") or {}).get("login") or "").lower()
         if edited is None or edited <= merged:
-            return pr["body"] or "", author
+            return (pr["body"] or "").replace("\r\n", "\n"), author
         edits = sorted((e for e in pr["userContentEdits"]["nodes"]
                         if e.get("editedAt") and ts(e["editedAt"]) <= merged),
                        key=lambda e: ts(e["editedAt"]), reverse=True)
         if edits and edits[0].get("diff") is not None and not edits[0].get("deletedAt"):
-            return edits[0]["diff"], author
+            return edits[0]["diff"].replace("\r\n", "\n"), author
         raise Permanent(f"{repo}#{number}: its description as of the merge can't be read")
 
     def item_links(self, body):
@@ -832,15 +832,18 @@ class Run:
             fresh = fresh_prs(item, plist)
             if not fresh:
                 continue
-            # same person as a task thread note: this DM stands by and goes out only if the thread note doesn't
-            standby = sorted({thread_people[p["number"]][creator] for p in fresh
-                              if creator in thread_people.get(p["number"], {})})
+            # PRs the same person also gets in a task thread: their DM stands by (one note per thread note) and goes
+            # out only if that thread note doesn't; the other PRs get the usual DM
+            groups = {}
+            for p in fresh:
+                groups.setdefault(thread_people.get(p["number"], {}).get(creator), []).append(p)
             if not info or info.get("state") != "active":
                 nid, _ = add(item, fresh, status="skipped", reason="monday item not found or not active")
                 self.report(f"skip:{nid}", f"{repo}: monday item {item} is gone or archived; no note.")
             else:
-                add(item, fresh, name=one_line(info["name"], 150), board=str(info["board"]["id"]),
-                    creator=str(info["creator_id"]), **({"standby": standby} if standby else {}))
+                for tnid, group in groups.items():
+                    add(item, group, name=one_line(info["name"], 150), board=str(info["board"]["id"]),
+                        creator=str(info["creator_id"]), **({"standby": [tnid]} if tnid else {}))
         self.s["slots"][key] = new
 
     def rollback(self, key, obs, prev, sha):
@@ -857,8 +860,11 @@ class Run:
         return n.get("name") or n["item"]
 
     def bot_id(self):
-        if not hasattr(self, "_bot_id"):
-            r = self.io.slack("auth.test")
+        if not getattr(self, "_bot_id", None):
+            try:
+                r = self.io.slack("auth.test")
+            except Transient:
+                return None
             self._bot_id = r.get("bot_id") if r.get("ok") else None
         return self._bot_id
 
@@ -950,7 +956,7 @@ class Run:
         now = self.io.now()
         if n.get("standby"):
             states = {(self.s["outbox"].get(t) or {}).get("status") for t in n["standby"]}
-            if states & {"sent", "unknown", "dry"}:
+            if states & {"sent", "unknown", "dry", None}:  # None: the thread note was pruned long ago
                 n.update(status="covered", reason="the same person got it in the task thread")
                 return
             if states & {"pending", "held", "claimed"}:
@@ -1084,6 +1090,9 @@ class Run:
             self.lines.append([None, f"Copy of the note in {name}'s thread didn't reach you ({r.get('error')}): {link or ''}"])
 
     def recover(self, nid, n):
+        if not self.bot_id():  # can't tell July's own messages apart right now: try again next run
+            return self.age(f"recover:{nid}", f"recover:{nid}", f"Still can't check whether a note reached its "
+                            f"recipient ({self.title(n)}, {n['env']}); Slack won't say who July is (auth.test).")
         cursor = None
         for _ in range(20):
             try:
