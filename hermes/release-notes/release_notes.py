@@ -254,6 +254,11 @@ class Store:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.path)
+        dfd = os.open(self.dir, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
 
     def ledger(self, **entry):
         fd = os.open(os.path.join(self.dir, "ledger.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -278,6 +283,7 @@ class Run:
         self.observed = {}       # slot key -> observation, this run
         self.present = set()     # project/env/ns/deployment seen in a successful listing (settled or not)
         self.synced = False      # monday index refreshed this run
+        self.resolved = {}       # slot key -> sha this run resolved the running image to
         self.env_ok = set()      # project/env read successfully this run
         self.started = io.now()
         self.compare_cache = {}
@@ -387,7 +393,7 @@ class Run:
                 value = f"{tag}@{digest}" if digest else tag
             self.s["open"].pop(f"unsettled:{key}", None)
             result.append((key, {"project": project, "env": env, "deployment": name, "image": base, "path": path,
-                                 "tag": tag, "kind": kind, "value": value, "rs": rs_md["uid"],
+                                 "tag": tag, "kind": kind, "value": value, "rs": rs_md["uid"], "pinned": bool(digest),
                                  "rs_created": ts(rs_md.get("creationTimestamp")),
                                  "pod_start": max(starts) if starts else None}))
         self.s["open"].pop(f"unsettled:{dkey}", None)
@@ -403,6 +409,10 @@ class Run:
         """Observation -> full commit sha of the app repo. Permanent if it can't be known."""
         repo = img["repo"]
         tag, kind = obs["tag"], tag_kind(obs["tag"])
+        if kind and obs["kind"] == "c" and obs.get("pinned"):
+            # `<tag>@sha256:...`: Kubernetes runs the digest, so the tag must be one of the digest's registry tags
+            if tag not in self.io.ecr_tags(ecfg, obs["path"], obs["value"]):
+                raise Permanent(f"{obs['image']}: tag {tag} is not a registry tag of the running digest")
         if kind == "semver":
             for t in ([tag] if tag.startswith("v") else [f"v{tag}", tag]):
                 try:
@@ -454,30 +464,33 @@ class Run:
             d = self.io.gh(f"repos/{repo}/compare/{base}...{head}?per_page=100&page={page}")
             if d.get("total_commits", 0) > MAX_COMMITS:
                 raise Permanent(f"{d['total_commits']} commits between the two versions; too many to announce")
-            batch = [c["sha"] for c in d.get("commits", [])]
+            batch = [(c["sha"], (c.get("commit") or {}).get("message") or "") for c in d.get("commits", [])]
             shas += batch
             if len(batch) < 100 or len(shas) >= d.get("total_commits", 0):
                 return shas
             page += 1
 
-    def prs_between(self, repo, base, head, paths):
+    def prs_between(self, repo, base, head, paths, env):
         commits = self.commits_between(repo, base, head)
-        inrange = set(commits)
+        inrange = {c for c, _ in commits}
+        direct = {m.group(1) for _, msg in commits for m in re.finditer(r"This reverts commit ([0-9a-f]{40})", msg)}
         prs = {}
-        for sha in commits:
+        for sha, _ in commits:
             for pr in self.io.gh(f"repos/{repo}/commits/{sha}/pulls?per_page=100"):
                 if pr.get("merged_at") and pr.get("merge_commit_sha") in inrange:
                     prs[pr["number"]] = pr
+        for n in [n for n, p in prs.items() if p.get("merge_commit_sha") in direct]:
+            del prs[n]  # reverted by a plain `git revert` commit in the same range
         if len(prs) > MAX_PRS_SCANNED:
             raise Permanent(f"{len(prs)} PRs between the two versions; too many to announce")
         if paths:
             prs = {n: p for n, p in prs.items() if self.touches(repo, n, paths)}
         if len(prs) > MAX_PRS_PER_SLOT:
             raise Permanent(f"{len(prs)} PRs between the two versions; too many to announce")
-        drop = self.reverts(repo, prs)
+        drop = self.reverts(repo, prs, env)
         return [prs[n] for n in sorted(prs) if n not in drop]
 
-    def reverts(self, repo, prs):
+    def reverts(self, repo, prs, env):
         """PR numbers to leave out: reverts and what they revert, by GitHub's "Reverts owner/repo#N" body ref, or
         by title when exactly one PR in the range has the reverted title. A revert of a revert brings the
         original back (odd/even parity). Unsent notes for a reverted PR are cancelled."""
@@ -501,10 +514,12 @@ class Run:
                                                       "no note for it.")
         drop = set(target)
         for n in sorted(target):
-            t, depth = target[n], 1
-            while t in target and target[t] is not None:
+            t, depth, seen = target[n], 1, {n}
+            while t in target and target[t] is not None and t not in seen:
+                seen.add(t)
                 t, depth = target[t], depth + 1
-            if t is None:
+            if t is None or t in seen:
+                self.report(f"revert:{repo}#{n}", f"{repo}#{n}: revert chain loops or is unclear; no note for it.")
                 continue
             root_reverted = depth % 2 == 1
             if t in prs:
@@ -514,9 +529,12 @@ class Run:
                     drop.discard(t)
             elif root_reverted:
                 for nid, note in self.s["outbox"].items():
-                    if note["repo"] == repo and note["status"] in ("pending", "held") and any(
-                            x["n"] == t for x in note["prs"]):
-                        note.update(status="skipped", reason=f"#{t} was reverted")
+                    if (note["repo"] == repo and note["env"] == env and note["status"] in ("pending", "held")
+                            and any(x["n"] == t for x in note["prs"])):
+                        note["prs"] = [x for x in note["prs"] if x["n"] != t]
+                        self.s["noted"].pop(f"{note['item']}|{env}|{repo}|{t}", None)
+                        if not note["prs"]:
+                            note.update(status="skipped", reason=f"#{t} was reverted")
                 self.report(f"revert:{repo}#{n}", f"{repo}#{n} reverts #{t} from an earlier deploy; no note.")
         return drop
 
@@ -653,7 +671,8 @@ class Run:
     def process_slot(self, key, obs, ecfg, img, mode):
         prev = self.s["slots"].get(key)
         if prev and prev["value"] == obs["value"]:
-            self.clear_age(f"slot:{key}")
+            if not prev.get("unresolved"):
+                self.resolved[key] = prev["sha"]
             return
         repo = img["repo"]
         try:
@@ -661,9 +680,10 @@ class Run:
         except Permanent as e:
             self.report(f"resolve:{key}:{obs['value']}", f"{key}: {e}; no notes for this deploy.")
             if prev:
-                prev["value"] = obs["value"]
+                prev.update(value=obs["value"], unresolved=True)  # keep sha as the next range's base
             return
         new = {"value": obs["value"], "sha": sha, "shown": shown, "rs": obs["rs"], "image": obs["image"]}
+        self.resolved[key] = sha
         if not prev:
             self.s["slots"][key] = new
             return
@@ -672,7 +692,7 @@ class Run:
             return
         try:
             status = self.compare_status(repo, prev["sha"], sha)
-            prs = self.prs_between(repo, prev["sha"], sha, img.get("paths")) if status == "ahead" else []
+            prs = self.prs_between(repo, prev["sha"], sha, img.get("paths"), obs["env"]) if status == "ahead" else []
         except Permanent as e:
             self.report(f"range:{key}:{sha}", f"{key}: {e}; no notes for the deploy of {shown}.")
             self.s["slots"][key] = new
@@ -766,14 +786,23 @@ class Run:
         except (Transient, EnvError):
             infos = None  # couldn't check: nothing is skipped or sent this run, claims are still recovered
         now = self.io.now()
-        sent_hour = [n for n in out.values() if n["status"] in ("sent", "claimed", "unknown")
-                     and now - n.get("claimed_at", 0) < HOUR]
+        def recent(n):
+            if n["status"] in ("claimed", "unknown"):
+                return True  # unresolved: always counts
+            return n["status"] == "sent" and now - float(n.get("ts") or 0) < HOUR
+        sent_hour = [n for n in out.values() if recent(n)]
         for nid, n in sorted(out.items(), key=lambda kv: kv[1]["created"]):
             try:
                 if n["status"] == "claimed":
                     self.recover(nid, n)
-                elif n["status"] in ("pending", "held") and infos is not None and not self.out_of_time():
-                    self.deliver_one(nid, n, infos, sent_hour)
+                elif n["status"] in ("pending", "held") and not self.out_of_time():
+                    mode = env_mode(self.cfg, n["project"], n["env"])
+                    if mode is None or mode != n["mode"]:
+                        self.skip(nid, n, "its env is off or dry_run changed since it was queued")
+                    elif self.recipient(n) is None:
+                        self.skip(nid, n, "its creator isn't in the people map or isn't allowed")
+                    elif infos is not None:
+                        self.deliver_one(nid, n, infos, sent_hour)
             except Permanent as e:
                 self.skip(nid, n, str(e))
             except (Transient, EnvError):
@@ -813,7 +842,9 @@ class Run:
             if f"{n['project']}/{n['env']}" not in self.env_ok or n["slot"].rsplit("/", 1)[0] in self.present:
                 return  # env unreadable, or the Deployment is mid-rollout: wait
             return self.skip(nid, n, "the service is no longer running", reopen=True)
-        cur_sha = self.s["slots"].get(n["slot"], {}).get("sha")
+        cur_sha = self.resolved.get(n["slot"])
+        if cur_sha is None:
+            return  # this run couldn't tell which commit runs: wait
         if cur_sha != n["sha"] and self.compare_status(n["repo"], n["sha"], cur_sha) != "ahead":
             return self.skip(nid, n, "rolled back before it was sent", reopen=True)
         late = n.get("deployed") is not None and now - n["deployed"] > HOUR
@@ -876,16 +907,23 @@ class Run:
                        to=n["to"])
 
     def recover(self, nid, n):
-        try:
-            r = self.io.slack("conversations.history", channel=n["channel"], oldest=str(n["claimed_at"] - 60),
-                              include_all_metadata="true", limit="100")
-        except Transient:
-            return
-        for m in r.get("messages", []) if r.get("ok") else []:
-            md = m.get("metadata") or {}
-            if md.get("event_type") == "july_release_note" and (md.get("event_payload") or {}).get("key") == nid:
-                self.mark_sent(nid, n, m["ts"])
+        cursor = None
+        for _ in range(20):
+            try:
+                r = self.io.slack("conversations.history", channel=n["channel"], oldest=str(n["claimed_at"] - 60),
+                                  include_all_metadata="true", limit="200", cursor=cursor)
+            except Transient:
                 return
+            if not r.get("ok"):
+                return
+            for m in r.get("messages", []):
+                md = m.get("metadata") or {}
+                if md.get("event_type") == "july_release_note" and (md.get("event_payload") or {}).get("key") == nid:
+                    self.mark_sent(nid, n, m["ts"])
+                    return
+            cursor = (r.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                break
         if self.io.now() - n["claimed_at"] > CLAIM_UNKNOWN:
             n.update(status="unknown")
             p = self.by_slack.get(n["to"], {})
@@ -920,9 +958,13 @@ class Run:
                 penv = f"{project}/{env}"
                 mode = env_mode(cfg, project, env)
                 if self.s["modes"].get(penv) != mode:
-                    # switched on/off or dry<->live: start over from what runs now (never back-fill)
+                    # switched on/off or dry<->live: start over from what runs now (never back-fill), and drop
+                    # notes queued under the old mode
                     self.s["slots"] = {k: v for k, v in self.s["slots"].items() if not k.startswith(penv + "/")}
                     self.s["modes"][penv] = mode
+                    for nid, n in self.s["outbox"].items():
+                        if f"{n['project']}/{n['env']}" == penv and n["status"] in ("pending", "held"):
+                            self.skip(nid, n, "its env was switched or dry_run changed")
                 if mode is None or self.out_of_time():
                     continue
                 images = p.get("images") or {}
@@ -963,7 +1005,7 @@ class Run:
                     except Permanent as e:
                         self.report(f"perm:{key}:{o['value']}", f"{key}: {e}; no notes for this deploy.")
                         if key in self.s["slots"]:
-                            self.s["slots"][key]["value"] = o["value"]
+                            self.s["slots"][key].update(value=o["value"], unresolved=True)
                 self.st.save()
         self.deliver()
         self.st.save()

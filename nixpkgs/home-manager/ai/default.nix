@@ -34,6 +34,7 @@ in
     ./trust-worktree.nix
     ./hc-worker.nix
     ./gateway.nix
+    ./release-notes-options.nix
   ];
 
   options.dotfiles.ai = with lib; {

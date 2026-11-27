@@ -1199,8 +1199,13 @@ the private overlay (`dotfiles.ai.releaseNotes`).
   `X.Y.Z`); `<sha>`, `<sha>-manual`, `<sha>-<digits>` -> that commit; a mutable
   container tag (`latest`) -> the pod's image digest looked up in ECR (`aws ecr
   describe-images`, the env's profile) for its sha tag. A mutable image-volume
-  ref is reported once and never announced (list such services here when they
-  show up).
+  ref is reported once and never announced. Seen at install (2026-11-27): mac
+  dev runs several node services from `latest` image volumes and some `latest`
+  images without a sha tag in ECR; digital-portal dev/uat run `<sha>-manual`
+  images built from commits not on GitHub; mac-mantis, mac-service-portal and
+  sanction-scanner have no release tags. None of these get notes until their
+  images carry a resolvable tag. A `<tag>@sha256:` pin must agree with the
+  registry (the tag must be one of the digest's ECR tags).
 - **What shipped:** the first sighting of a slot is a baseline (no back-fill;
   switching an env on/off or dry_run on/off rebaselines it). When the commit
   moves forward: commits old..new (compare API, paginated, at most 500), PRs

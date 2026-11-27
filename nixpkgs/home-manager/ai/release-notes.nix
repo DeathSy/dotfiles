@@ -6,7 +6,8 @@
 # DMs each task's creator a fixed Thai note as July (bot token). Guide: docs/ai-setup.md,
 # "Release notes". Imported by nixpkgs/hosts/garage-hq.nix next to hermes.nix.
 #
-# Everything that decides who gets a message is built here (read-only in the store):
+# Options: release-notes-options.nix (shared, so the private overlay evaluates on every
+# host). Everything that decides who gets a message is built here (read-only in the store):
 # flags, limits, envs, images, boards and the people map. The private overlay sets the
 # values. Note: the people map (names, Slack ids, monday ids, GitHub logins) ends up in
 # the world-readable store, as the private overlay's other ids already do.
@@ -32,39 +33,6 @@ let
   '';
 in
 {
-  options.dotfiles.ai.releaseNotes = {
-    enable = lib.mkEnableOption "July's automatic release notes";
-    dryRun = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-      description = "Send every note to the owner only, as \"would send\". Projects and envs can also set dry_run.";
-    };
-    mondayAccount = lib.mkOption { type = lib.types.str; description = "monday.com account slug (<slug>.monday.com)."; };
-    perHour = lib.mkOption { type = lib.types.int; default = 20; };
-    perRecipientHour = lib.mkOption { type = lib.types.int; default = 5; };
-    people = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule {
-        options = {
-          name = lib.mkOption { type = lib.types.str; };
-          slack = lib.mkOption { type = lib.types.str; };
-          monday = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
-          github = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; };
-        };
-      });
-      default = [ ];
-      description = "Who can receive notes: monday creator id -> Slack id. Every Slack id must be the owner or a colleague.";
-    };
-    projects = lib.mkOption {
-      type = lib.types.attrsOf lib.types.anything;
-      default = { };
-      description = ''
-        Per project: { enabled?, dry_run?, envs.<env> = { context, namespaces, aws_profile, aws_region,
-        registry_id?, enabled?, dry_run? }; images.<image repo name> = { repo = "org/name"; boards = [ id ];
-        paths? = [ glob ] }; }. See docs/ai-setup.md.
-      '';
-    };
-  };
-
   config = lib.mkIf cfg.enable {
     assertions = [
       {

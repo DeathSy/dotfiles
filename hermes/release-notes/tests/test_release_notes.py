@@ -577,6 +577,90 @@ class Review(Base):
         self.assertIn("&lt;!here&gt;", text)
         self.assertNotIn("&amp;lt;", text)
 
+    # stage-2 code review cases
+
+    def test_held_note_not_sent_when_running_image_is_unresolvable(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.queue_only()
+        self.ship("latest", "sha256:unknown", "3")      # rolled to an image with no commit tag
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["pending"])
+
+    def test_self_referencing_revert_does_not_hang(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], title="Odd", body="Reverts org/svc#7")]
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()                                   # returns, no infinite loop
+        self.assertIn("revert chain", self.notes_to(OWNER)[-1]["text"])
+
+    def test_direct_git_revert_commit_cancels_pr(self):
+        real = self.io.gh
+        def gh(path):
+            d = real(path)
+            if "/compare/" in path and "per_page=100" in path:
+                for c in d["commits"]:
+                    if c["sha"] == SHA["c"]:
+                        c["commit"] = {"message": f"Revert stuff\n\nThis reverts commit {SHA['b']}."}
+            return d
+        self.io.gh = gh
+        self.run_once()
+        self.ship("1.2.0", "sha256:d3", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_revert_in_one_env_keeps_other_env_notes(self):
+        self.cfg["projects"]["mac"]["envs"]["dev"] = {"context": "ctx2", "namespaces": ["ns"], "aws_profile": "p",
+                                                      "aws_region": "r"}
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.queue_only()                                 # notes queued for dev and qa
+        st = self.state()
+        self.assertEqual(sorted(n["env"] for n in st["outbox"].values()), ["dev", "qa"])
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        r.reverts("org/svc", {9: pr(9, SHA["c"], title='Revert "Add feature"', body="Reverts org/svc#7")}, "dev")
+        r.st.save()
+        st = self.state()
+        by_env = {n["env"]: n["status"] for n in st["outbox"].values()}
+        self.assertEqual(by_env, {"dev": "skipped", "qa": "pending"})
+
+    def test_tag_and_digest_must_agree(self):
+        self.io.ecr = {"sha256:d2": ["1.0.0"]}             # the registry says d2 is 1.0.0, the pin says 1.1.0
+        self.run_once()
+        c = cluster("1.1.0@sha256:d2", "sha256:d2", rev="2")
+        self.io.cluster = c
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+        self.assertIn("not a registry tag", self.notes_to(OWNER)[-1]["text"])
+
+    def test_env_switched_while_monday_down_drops_queued_note(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.queue_only()
+        self.io.monday_fail = True
+        self.cfg["projects"]["mac"]["envs"]["qa"]["enabled"] = False
+        self.run_once()
+        self.cfg["projects"]["mac"]["envs"]["qa"]["enabled"] = True
+        self.io.monday_fail = False
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_unresolved_claims_count_against_the_limit(self):
+        self.cfg["limits"]["per_recipient_hour"] = 1
+        self.io.pulls[SHA["c"]] = [pr(8, SHA["c"])]
+        self.io.bodies[8] = "monday: https://acme.monday.com/boards/10/pulses/501"
+        self.io.items_["501"] = dict(self.io.items_["500"], id="501")
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.io.slack_fail = "transient"
+        self.run_once()                                   # first note claimed, outcome unknown
+        self.io.slack_fail = None
+        self.io.t += 2 * 3600
+        self.ship("1.2.0", "sha256:d3", "3")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])        # held: the unknown claim still counts
+
 
 class Static(unittest.TestCase):
     def test_every_query_is_read_only(self):
