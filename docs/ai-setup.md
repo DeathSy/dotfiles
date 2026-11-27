@@ -500,6 +500,7 @@ default plugins.
   | `hermes/api-server-key` | `hermes-agent/api-server-key` | Hermes (`API_SERVER_KEY`), the 8443 publishing check |
   | `hermes/dashboard-password` | `hermes-agent/dashboard-password-hash` (scrypt hash) | Hermes dashboard sign-in |
   | `hermes/dashboard-session-token` (32+ chars) | `hermes-agent/dashboard-session-token` | Hermes dashboard token-mode sign-in (`HERMES_DASHBOARD_SESSION_TOKEN`) |
+  | `hermes/monday-api-token` | `hermes-agent/monday-api-token` | the release-notes job and the chat monday MCP server (inside their processes) |
 
   No secret is in `~/.hermes/.env`, `config.yaml` or the Nix store (the
   dashboard's API-keys page could write one into `.env`;
@@ -541,6 +542,35 @@ default plugins.
   next rebuild. Keeping `inbox` out of chat is tool-list hygiene, not a
   boundary: a chat turn's terminal can edit `config.yaml` or run
   `inbox_mcp.py` itself.
+- **monday in chat (read-only):** MCP server `monday` (`hermes/inbox-monitor/monday_mcp.py`), offered to every
+  chat surface that gets `mcp-personal` (Slack, CLI, TUI, ACP, the API server and webhooks), never to cron
+  through `platform_toolsets.cron`. The owner chose this on 2026-11-27 knowing colleagues can then read whatever
+  he can see on monday. The package is pinned by `hermes/monday-mcp/package-lock.json` and installed at
+  activation with `npm ci --ignore-scripts` (integrity-checked, an empty npmrc, the public registry) into
+  `~/.local/share/hermes-monday-mcp/<lock hash>`, made read-only, and `current` is switched to it only after a
+  successful install (the one before stays until the next lockfile change). It runs on Nix's Node 22.
+  - Read-only, three ways: the server's read-only API mode (`--read-only true` etc. plus the `MONDAY_*`
+    variables: its parser ignores a bare `--read-only`, found live) registers only READ tools; `all_api_read`
+    refuses a plain mutation; Hermes' `tools.include` allows 30 read tools (not
+    `submit_bug_or_feature_request`; resources and prompts off). After changing the lockfile, list the tools
+    again (MCP `tools/list` through the wrapper) and update the allowlist in `hermes.nix`.
+  - The token: the wrapper's paths are fixed at build time; it reads the Keychain itself and hands the token to
+    node on fd 3 (`monday_preload.cjs`), so it is not in argv, config.yaml or the exec environment (`ps eww`,
+    checked live). The server runs from a read-only store folder, also its HOME (no `.env` to load, no
+    `~/.node_modules`), with the API endpoint pinned, `encoding` and `supports-color` pinned in the lockfile
+    (the bundle tries to load them; unpinned, Node would search folders up to the home), and
+    `--disable-sigusr1` (no inspector by signal). The token itself is full read-write.
+  - Accepted risk (owner, 2026-11-27, docs-only instead of terminal deny rules): July's terminal can read the
+    Keychain item (`security find-generic-password`, created with `-T /usr/bin/security`, so no prompt), a
+    process's environment, or start the wrapper by hand, without any approval: the smart approver only sees
+    commands Hermes' detector flags, and these aren't. So a colleague, or text in a monday item, update or form
+    that tricks July, can get the read-write token into chat. The smart_policy lines on these only apply if a
+    command is flagged for another reason.
+  - Owner decisions (2026-11-27), against the reviewers' advice: keep `all_api_read` (a document with a query
+    and a mutation passes its own check, so only monday's server stops it; it can read the user's
+    email-to-board token), and leave the `iso-docs-sync` cron job as it is (its toolsets name no MCP server, so
+    Hermes gives it every server, monday included). `hermes-config-check` reports that job, any job naming
+    `monday`, and an unreadable `jobs.json`.
 - **Inbox monitor:** `hermes/inbox-monitor/` (code, generic skill, README).
   Everything personal (the owner's names, ids, lists, query templates, known
   not-tasks) is in `~/.local/state/inbox-monitor/config.json` (0600) and
