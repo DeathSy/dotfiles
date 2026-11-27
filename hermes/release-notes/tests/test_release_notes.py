@@ -399,5 +399,228 @@ class Message(unittest.TestCase):
                          ("mac-core", "9640477", "sha256:ee"))
 
 
+class Review(Base):
+    """Cases from the T1 code review."""
+
+    def setUp(self):
+        super().setUp()
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.bodies[7] = "monday: https://acme.monday.com/boards/10/pulses/500"
+
+    def queue_only(self):
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        r.deliver = lambda: None
+        r.main()
+        self.io.t += 600
+        return r
+
+    def test_permanent_range_error_advances_slot(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        real = self.io.gh
+        self.io.gh = lambda path: (_ for _ in ()).throw(rn.Permanent("compare 404")) if "/compare/" in path else real(path)
+        self.run_once()
+        self.assertEqual(self.state()["slots"]["mac/qa/ns/svc/c:svc"]["sha"], SHA["b"])
+        self.io.gh = real
+        self.io.pulls[SHA["c"]] = [pr(8, SHA["c"])]
+        self.io.bodies[8] = "monday: https://acme.monday.com/boards/10/pulses/500"
+        self.ship("1.2.0", "sha256:d3", "3")
+        self.run_once()
+        notes = self.notes_to(ALICE)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("/pull/8", notes[0]["text"])
+        self.assertNotIn("/pull/7", notes[0]["text"])
+
+    def test_note_waits_while_deployment_mid_rollout(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.queue_only()
+        c = cluster("1.2.0", "sha256:d3", rev="3")
+        c["deployments"]["items"][0]["status"]["updatedReplicas"] = 0
+        self.io.cluster = c
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["pending"])
+
+    def test_more_than_25_items_are_checked_in_chunks(self):
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        for i in range(60):
+            self.io.items_[str(1000 + i)] = {"id": str(1000 + i), "name": "x", "creator_id": "2", "state": "active",
+                                             "board": {"id": "10"}}
+        calls = []
+        real = self.io.monday
+        self.io.monday = lambda q, v=None: (calls.append(len(v["i"])), real(q, v))[1]
+        got = r.items({str(1000 + i) for i in range(60)})
+        self.assertEqual(len(got), 60)
+        self.assertTrue(all(n <= 25 for n in calls))
+
+    def test_removed_project_with_pending_note_does_not_crash(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.queue_only()
+        self.cfg = config(envs={"uat": {"context": "ctx", "namespaces": ["ns"], "aws_profile": "p", "aws_region": "r"}})
+        self.run_once()
+        st = self.state()
+        self.assertEqual([n["status"] for n in st["outbox"].values()], ["skipped"])
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_readded_env_starts_from_baseline(self):
+        self.run_once()
+        self.cfg["projects"]["mac"]["envs"]["qa"]["enabled"] = False
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.cfg["projects"]["mac"]["envs"]["qa"]["enabled"] = True
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_failed_summary_is_repeated(self):
+        self.io.cluster = cluster("x", volume="latest")
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: {"ok": False, "error": "channel_not_found"} if m == "chat.postMessage" else real(m, **kw)
+        self.run_once()
+        self.io.slack = real
+        self.run_once()
+        self.assertIn("mutable tag", self.notes_to(OWNER)[-1]["text"])
+
+    def test_creator_change_between_queue_and_send(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.queue_only()
+        self.io.items_["500"]["creator_id"] = "3"
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE) + self.notes_to(BOB), [])
+
+    def test_rollback_between_queue_and_send_reopens(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.queue_only()
+        self.ship("1.0.0", "sha256:d1", "3")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+        self.ship("1.1.0", "sha256:d2", "4")
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_deleted_monday_update_stops_binding(self):
+        self.io.bodies[7] = ""
+        self.io.updates[10] = [{"id": "u1", "item_id": "500", "creator_id": "1", "created_at": "2027-01-01",
+                                "text_body": "https://github.com/org/svc/pull/7", "body": ""}]
+        self.run_once()
+        self.io.updates[10] = []
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_body_as_of_merge_uses_edit_history(self):
+        def gql(query, strings, ints):
+            return {"repository": {"pullRequest": {
+                "body": "monday: https://acme.monday.com/boards/10/pulses/999", "lastEditedAt": "2027-01-16T00:00:00Z",
+                "mergedAt": "2027-01-15T07:00:00Z", "author": {"login": "alice"},
+                "userContentEdits": {"nodes": [
+                    {"editedAt": "2027-01-16T00:00:00Z", "deletedAt": None,
+                     "diff": "monday: https://acme.monday.com/boards/10/pulses/999"},
+                    {"editedAt": "2027-01-14T00:00:00Z", "deletedAt": None,
+                     "diff": "monday: https://acme.monday.com/boards/10/pulses/500"}]}}}}
+        self.io.gh_graphql = gql
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_path_globs_filter_monorepo_prs(self):
+        self.cfg["projects"]["mac"]["images"]["svc"]["paths"] = ["apps/portal/**"]
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])   # the PR only touches apps/core
+
+    def test_mixed_digests_wait(self):
+        self.run_once()
+        c = cluster("latest", "sha256:d2", rev="2", replicas=2)
+        c["pods"]["items"][1]["status"]["containerStatuses"][0]["imageID"] = "x/svc@sha256:other"
+        self.io.cluster = c
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_pods_of_another_replicaset_ignored(self):
+        self.run_once()
+        c = cluster("1.1.0", "sha256:d2", rev="2")
+        c["pods"]["items"][0]["metadata"]["ownerReferences"] = [{"uid": "MIGRATION-JOB"}]
+        self.io.cluster = c
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_progress_deadline_exceeded_waits(self):
+        self.run_once()
+        c = cluster("1.1.0", "sha256:d2", rev="2")
+        c["deployments"]["items"][0]["status"]["conditions"] = [{"type": "Progressing", "reason": "ProgressDeadlineExceeded"}]
+        self.io.cluster = c
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_ratelimited_post_goes_back_to_pending(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: {"ok": False, "error": "ratelimited"} if m == "chat.postMessage" else real(m, **kw)
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["pending"])
+        self.io.slack = real
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_dry_preview_is_escaped_once(self):
+        self.cfg["dry_run"] = True
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        text = self.notes_to(OWNER)[-1]["text"]
+        self.assertIn("&lt;!here&gt;", text)
+        self.assertNotIn("&amp;lt;", text)
+
+
+class Static(unittest.TestCase):
+    def test_every_query_is_read_only(self):
+        import re
+        with open(rn.__file__) as f:
+            src = f.read()
+        for q in re.findall(r'"(query[^"]*|mutation[^"]*)', src):
+            self.assertTrue(q.startswith("query"), q)
+        self.assertNotIn("mutation", src)
+
+    def test_load_config_rejects_unknown_slack_id(self):
+        cfg = config()
+        cfg["people"].append({"name": "X", "slack": "UOUTSIDER", "monday": "9"})
+        path = os.path.join(tempfile.mkdtemp(), "c.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        os.environ["RELEASE_NOTES_CONFIG"] = path
+        with self.assertRaises(SystemExit):
+            rn.load_config()
+
+
+class Deadman(unittest.TestCase):
+    def test_release_notes_check(self):
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "inbox-monitor"))
+        import deadman
+        d = tempfile.mkdtemp()
+        sent = []
+        deadman.send = lambda text: sent.append(text) or True
+        os.environ["RELEASE_NOTES_STATE"] = d
+        mine = {}
+        with open(os.path.join(d, "state.json"), "w") as f:
+            json.dump({"last_ok_at": 1000}, f)
+        deadman.release_notes_check(1000 + 60, mine)
+        self.assertEqual(sent, [])
+        deadman.release_notes_check(1000 + 2 * 3600, mine)
+        self.assertEqual(len(sent), 1)
+        deadman.release_notes_check(1000 + 3 * 3600, mine)
+        self.assertEqual(len(sent), 1)
+        with open(os.path.join(d, "state.json"), "w") as f:
+            json.dump({"last_ok_at": 1000 + 3 * 3600}, f)
+        deadman.release_notes_check(1000 + 3 * 3600 + 60, mine)
+        self.assertEqual(sent[-1], "Release notes recovered.")
+        del os.environ["RELEASE_NOTES_STATE"]
+
+
 if __name__ == "__main__":
     unittest.main()

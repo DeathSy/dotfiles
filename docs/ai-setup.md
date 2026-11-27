@@ -1214,8 +1214,11 @@ the private overlay (`dotfiles.ai.releaseNotes`).
   (`userContentEdits`). A `monday: <url>` line wins; otherwise exactly one
   monday item link. Otherwise one update on an allowed board that contains the
   PR URL and was written by the owner or the PR's author. Promotion PRs
-  (head `main`/`develop`/`release/*`…) are never bound. Each image lists its
-  allowed boards. Zero or several matches -> owner summary, no note.
+  (head `main`/`develop`/`release/*`…) are never bound (one summary line). Each
+  image lists its allowed boards. Zero or several matches -> owner summary, no
+  note. Known gap: a monorepo PR that links a task but touches none of an
+  image's `paths` is dropped without a line. The update-author path needs the
+  people map's `github` logins; without them only the owner's updates count.
 - **Recipient:** the item's creator via the people map (monday id -> Slack id),
   which must be the owner or a colleague (checked at build time and at send
   time). Unmapped creators are reported, never redirected.

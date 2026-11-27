@@ -33,7 +33,8 @@ AUTH_REPEAT = 12 * HOUR   # expired-login reminder at most this often per env
 CLAIM_UNKNOWN = HOUR      # a claimed note not found in the DM after this long -> "unknown outcome"
 RUN_BUDGET = 8 * 60       # stop starting new work after this many seconds
 MAX_COMMITS = 500         # larger ranges are reported, not announced
-MAX_PRS_PER_SLOT = 60
+MAX_PRS_PER_SLOT = 60     # after the monorepo path filter
+MAX_PRS_SCANNED = 300     # before it
 MONDAY_PAGES = 200
 SEMVER = re.compile(r"^v?\d+(?:\.\d+){1,3}$")
 SHA_TAG = re.compile(r"^([0-9a-f]{7,40})(?:-(?:manual|\d{4,8}))?$")
@@ -63,8 +64,7 @@ def classify(stderr):
     s = stderr.lower()
     if "executable file not found" in s or "no such file or directory" in s and "exec" in s:
         return "tool"
-    if any(k in s for k in ("sso", "token has expired", "expired", "unauthorized", "credentials", "forbidden",
-                             "you must be logged in")):
+    if any(k in s for k in ("sso", "token has expired", "expired", "credentials", "you must be logged in")):
         return "auth"
     if any(k in s for k in ("unable to connect", "i/o timeout", "no such host", "connection refused",
                              "timeout", "network is unreachable", "tls handshake")):
@@ -132,11 +132,15 @@ class IO:
         for k, v in ints.items():
             argv += ["-F", f"{k}={int(v)}"]
         rc, out, err = self._run(argv, 60)
-        if rc != 0:
+        try:
+            d = json.loads(out) if out.strip() else {}
+        except ValueError:
+            d = {}
+        errors = d.get("errors") or []
+        if any(e.get("type") in ("NOT_FOUND", "FORBIDDEN") for e in errors):
+            raise Permanent(f"GitHub GraphQL: {errors[0].get('message', '')[:120]}")
+        if rc != 0 or errors or "data" not in d:
             raise Transient(f"GitHub GraphQL failed ({err.strip()[:120]})")
-        d = json.loads(out)
-        if d.get("errors"):
-            raise Permanent(f"GitHub GraphQL: {d['errors'][0].get('message', '')[:120]}")
         return d["data"]
 
     def keychain(self, account):
@@ -210,9 +214,9 @@ def tag_kind(tag):
 
 def env_mode(cfg, project, env):
     """'live', 'dry' or None (off)."""
-    p = cfg["projects"].get(project) or {}
-    e = (p.get("envs") or {}).get(env) or {}
-    if not p.get("enabled", True) or not e.get("enabled", True):
+    p = cfg["projects"].get(project)
+    e = (p or {}).get("envs", {}).get(env)
+    if p is None or e is None or not p.get("enabled", True) or not e.get("enabled", True):
         return None
     if cfg.get("dry_run", True) or p.get("dry_run") or e.get("dry_run"):
         return "dry"
@@ -269,8 +273,11 @@ class Run:
         self.owner = cfg["owner_slack_id"]
         self.owner_monday = str((self.by_slack.get(self.owner) or {}).get("monday") or "")
         self.account = cfg["monday_account"]
-        self.lines = []          # summary lines for the owner, (condition key or None, text)
+        self.lines = []          # summary lines for the owner
+        self.staged = {}         # condition keys of this run's lines; marked reported once the summary is posted
         self.observed = {}       # slot key -> observation, this run
+        self.present = set()     # project/env/ns/deployment seen in a successful listing (settled or not)
+        self.synced = False      # monday index refreshed this run
         self.env_ok = set()      # project/env read successfully this run
         self.started = io.now()
         self.compare_cache = {}
@@ -280,9 +287,9 @@ class Run:
         """Queue a summary line once per key (or again after `repeat` seconds)."""
         if key:
             last = self.s["reported"].get(key)
-            if last and (repeat is None or self.io.now() - last < repeat):
+            if key in self.staged or last and (repeat is None or self.io.now() - last < repeat):
                 return
-            self.s["reported"][key] = self.io.now()
+            self.staged[key] = self.io.now()
         self.lines.append(text)
 
     def age(self, key, first_key, text):
@@ -329,10 +336,11 @@ class Run:
                     slots.append(("v", v["name"], path, base, tag, digest))
         if not slots:
             return []
+        dkey = f"{project}/{env}/{ns}/{name}"
+        self.present.add(dkey)
         replicas = spec.get("replicas", 1)
         if replicas == 0:
             return []
-        dkey = f"{project}/{env}/{ns}/{name}"
         rev = (md.get("annotations") or {}).get("deployment.kubernetes.io/revision")
         later = again.get(uid)
         conds = {c.get("type"): c for c in status.get("conditions", []) or []}
@@ -460,10 +468,12 @@ class Run:
             for pr in self.io.gh(f"repos/{repo}/commits/{sha}/pulls?per_page=100"):
                 if pr.get("merged_at") and pr.get("merge_commit_sha") in inrange:
                     prs[pr["number"]] = pr
-        if len(prs) > MAX_PRS_PER_SLOT:
+        if len(prs) > MAX_PRS_SCANNED:
             raise Permanent(f"{len(prs)} PRs between the two versions; too many to announce")
         if paths:
             prs = {n: p for n, p in prs.items() if self.touches(repo, n, paths)}
+        if len(prs) > MAX_PRS_PER_SLOT:
+            raise Permanent(f"{len(prs)} PRs between the two versions; too many to announce")
         drop = self.reverts(repo, prs)
         return [prs[n] for n in sorted(prs) if n not in drop]
 
@@ -550,37 +560,58 @@ class Run:
         return {(b, i) for b, i in re.findall(url + r"(?![\d])", body)}
 
     def sync_monday(self, boards):
-        idx = self.s["monday"].setdefault("prs", {})
+        """Index the allowed boards' updates by id: {update id: {item, creator, board, created, prs}}. Each run re-reads
+        updates newer than (last newest - 2 days); in that window, updates that vanished are dropped and edited
+        ones replaced, so a corrected or deleted link stops binding."""
+        if self.synced:
+            return
+        ups_idx = self.s["monday"].setdefault("updates", {})
         synced = self.s["monday"].setdefault("synced", {})
         q = ("query($b:[ID!],$p:Int!){boards(ids:$b){updates(limit:100,page:$p)"
              "{id item_id creator_id created_at text_body body}}}")
         for b in sorted({str(x) for x in boards}):
             since = synced.get(b)
-            newest = since
+            newest, seen, complete = since, set(), False
             for page in range(1, MONDAY_PAGES + 1):
                 bd = self.io.monday(q, {"b": [b], "p": page})["boards"]
                 ups = bd[0]["updates"] if bd else []
                 for u in ups:
-                    for r, n in PR_URL.findall(f"{u.get('text_body') or ''} {u.get('body') or ''}"):
-                        url = f"https://github.com/{r}/pull/{n}".lower()
-                        ent = [str(u["item_id"]), str(u["id"]), str(u.get("creator_id")), b]
-                        if ent not in idx.setdefault(url, []):
-                            idx[url].append(ent)
+                    uid = str(u["id"])
+                    seen.add(uid)
+                    prs = sorted({f"https://github.com/{r}/pull/{n}".lower()
+                                  for r, n in PR_URL.findall(f"{u.get('text_body') or ''} {u.get('body') or ''}")})
+                    if prs:
+                        ups_idx[uid] = {"item": str(u["item_id"]), "creator": str(u.get("creator_id")), "board": b,
+                                        "created": u.get("created_at") or "", "prs": prs}
+                    else:
+                        ups_idx.pop(uid, None)
                     newest = max(newest or "", u.get("created_at") or "")
                 old = since and ups and all((u.get("created_at") or "") < since for u in ups)
                 if len(ups) < 100 or old:
+                    complete = True
                     break
+            if complete:
+                for uid, u in list(ups_idx.items()):
+                    if u["board"] == b and (not since or u["created"] >= since) and uid not in seen:
+                        del ups_idx[uid]
             if newest:
-                # re-read the last two days next time, in case of late edits
                 synced[b] = (datetime.datetime.fromisoformat(newest.replace("Z", "+00:00"))
                              - datetime.timedelta(days=2)).isoformat().replace("+00:00", "Z")
+        self.s["monday"].pop("prs", None)  # pre-release index format
+        self.synced = True
+
+    def monday_hits(self, link):
+        link = link.lower()
+        return [u for u in self.s["monday"].get("updates", {}).values() if link in u["prs"]]
 
     def item_for_pr(self, repo, pr, boards):
         """-> monday item id (str), or None with a summary line. Permanent/Transient propagate."""
         number, link = pr["number"], pr["html_url"]
         head = ((pr.get("head") or {}).get("ref") or "")
         if head in LONG_LIVED or head.startswith("release/"):
-            return None  # a promotion PR (develop -> main): its own PRs carry the tasks
+            # a promotion PR (develop -> main): the PRs merged into its head carry the tasks
+            self.report(f"promo:{repo}#{number}", f"{link} merges `{head}` (a promotion PR); not bound to a task.")
+            return None
         body, author = self.body_at_merge(repo, number)
         boards = {str(b) for b in boards}
         links = self.item_links(body)
@@ -594,10 +625,10 @@ class Run:
                 self.report(f"multi:{repo}#{number}", f"{link} links {len(items)} monday items; no note (add one `monday: <url>` line).")
                 return None
             return items.pop()
-        hits = self.s["monday"].get("prs", {}).get(link.lower(), [])
-        authors = {self.owner_monday} | ({str(self.by_github[author]["monday"])} if author in self.by_github else set())
-        authors.discard("")
-        items = {i for i, _, creator, b in hits if b in boards and creator in authors}
+        hits = self.monday_hits(link)
+        authors = {self.owner_monday} | ({str(self.by_github[author].get("monday") or "")} if author in self.by_github else set())
+        authors -= {"", "None"}
+        items = {h["item"] for h in hits if h["board"] in boards and h["creator"] in authors}
         if len(items) == 1:
             return items.pop()
         if len(items) > 1:
@@ -607,10 +638,16 @@ class Run:
         return None
 
     def items(self, ids):
-        if not ids:
-            return {}
-        d = self.io.monday("query($i:[ID!]){items(ids:$i){id name creator_id state board{id}}}", {"i": sorted(ids)})
-        return {str(it["id"]): it for it in d["items"]}
+        """{id: item} for the ids monday returns. An id is absent only when monday returned nothing for it alone."""
+        q = "query($i:[ID!]){items(ids:$i,limit:25){id name creator_id state board{id}}}"
+        ids, out = sorted(ids), {}
+        for i in range(0, len(ids), 25):
+            for it in self.io.monday(q, {"i": ids[i:i + 25]})["items"]:
+                out[str(it["id"])] = it
+        for i in [x for x in ids if x not in out]:
+            for it in self.io.monday(q, {"i": [i]})["items"]:
+                out[str(it["id"])] = it
+        return out
 
     # per-slot change handling -----------------------------------------------------------------------------
     def process_slot(self, key, obs, ecfg, img, mode):
@@ -626,14 +663,20 @@ class Run:
             if prev:
                 prev["value"] = obs["value"]
             return
-        new = {"value": obs["value"], "sha": sha, "shown": shown, "rs": obs["rs"]}
+        new = {"value": obs["value"], "sha": sha, "shown": shown, "rs": obs["rs"], "image": obs["image"]}
         if not prev:
             self.s["slots"][key] = new
             return
         if prev["sha"] == sha:
             self.s["slots"][key] = new
             return
-        status = self.compare_status(repo, prev["sha"], sha)
+        try:
+            status = self.compare_status(repo, prev["sha"], sha)
+            prs = self.prs_between(repo, prev["sha"], sha, img.get("paths")) if status == "ahead" else []
+        except Permanent as e:
+            self.report(f"range:{key}:{sha}", f"{key}: {e}; no notes for the deploy of {shown}.")
+            self.s["slots"][key] = new
+            return
         if status == "behind":
             self.s["slots"][key] = new
             self.rollback(key, obs, prev, sha)
@@ -642,8 +685,7 @@ class Run:
             self.report(f"diverged:{key}:{sha}", f"{key}: now runs {shown}, which is not a successor of {prev['shown']}; no notes.")
             self.s["slots"][key] = new
             return
-        prs = self.prs_between(repo, prev["sha"], sha, img.get("paths"))
-        deployed = obs["rs_created"] if obs["rs"] != prev.get("rs") else self.io.now()
+        deployed = obs["rs_created"] if obs["rs"] != prev.get("rs") else (obs["pod_start"] or self.io.now())
         per_item = {}
         for pr in prs:
             try:
@@ -712,11 +754,10 @@ class Run:
                 elements.append({"type": "text", "text": part[1]})
                 plain.append(part[1])
         blocks = [{"type": "rich_text", "elements": [{"type": "rich_text_section", "elements": elements}]}]
-        return slack_escape("".join(plain)), blocks
+        return slack_escape("".join(plain)), blocks, "".join(plain)
 
     def deliver(self):
         out = self.s["outbox"]
-        now = self.io.now()
         live = [n for n in out.values() if n["status"] in ("pending", "held", "claimed")]
         if not live:
             return
@@ -724,78 +765,73 @@ class Run:
             infos = self.items({n["item"] for n in live})
         except (Transient, EnvError):
             infos = None  # couldn't check: nothing is skipped or sent this run, claims are still recovered
+        now = self.io.now()
         sent_hour = [n for n in out.values() if n["status"] in ("sent", "claimed", "unknown")
                      and now - n.get("claimed_at", 0) < HOUR]
         for nid, n in sorted(out.items(), key=lambda kv: kv[1]["created"]):
-            if n["status"] == "claimed":
-                self.recover(nid, n)
-                continue
-            if n["status"] not in ("pending", "held"):
-                continue
-            if self.out_of_time() or infos is None:
-                continue
-            mode = env_mode(self.cfg, n["project"], n["env"])
-            why = None
-            info = infos.get(n["item"])
-            person = self.recipient(n)
-            img = (self.cfg["projects"][n["project"]].get("images") or {}) if mode else {}
-            boards = {str(b) for i in img.values() if i.get("repo") == n["repo"] for b in i.get("boards", [])}
-            if mode is None:
-                why = "its env or project is switched off"
-            elif mode != n["mode"]:
-                why = "dry_run changed since it was queued"
-            elif not info or info.get("state") != "active":
-                why = "the monday item is gone or archived"
-            elif str(info["creator_id"]) != n["creator"] or str(info["board"]["id"]) != n["board"]:
-                why = "the monday item's creator or board changed"
-            elif n["board"] not in boards:
-                why = "the item's board is not allowed for this repo"
-            elif person is None:
-                why = "its creator isn't in the people map or isn't allowed"
-            if why:
-                n.update(status="skipped", reason=why)
-                self.report(f"skip:{nid}", f"Not sent ({why}): {n.get('name', n['item'])} ({n['env']}).")
-                self.st.ledger(at=now, id=nid, status="skipped", item=n["item"], env=n["env"], repo=n["repo"])
-                continue
-            cur = self.observed.get(n["slot"])
-            if cur is None:
-                if f"{n['project']}/{n['env']}" not in self.env_ok:
-                    continue  # couldn't read the env this run; try again later
-                self.reopen(n, "the service is no longer running")
-                continue
-            cur_sha = self.s["slots"].get(n["slot"], {}).get("sha")
-            if cur_sha != n["sha"]:
-                try:
-                    st = self.compare_status(n["repo"], n["sha"], cur_sha)
-                except (Transient, Permanent):
-                    continue
-                if st != "ahead":
-                    self.reopen(n, "rolled back before it was sent")
-                    self.report(f"skip:{nid}", f"Not sent (rolled back): {n['name']} ({n['env']}).")
-                    continue
-            late = n.get("deployed") is not None and now - n["deployed"] > HOUR
-            text, blocks = self.message(n, late)
-            if n["mode"] == "dry":
-                n.update(status="dry")
-                self.lines.append(f"[dry run] would send to {person['name']}:\n{text}")
-                self.st.ledger(at=now, id=nid, status="dry", item=n["item"], env=n["env"], repo=n["repo"],
-                               to=person["slack"])
-                continue
-            mine = [x for x in sent_hour if x.get("to") == person["slack"]]
-            limits = self.cfg.get("limits", {})
-            if len(sent_hour) >= limits.get("per_hour", 20) or len(mine) >= limits.get("per_recipient_hour", 5):
-                if n["status"] != "held":
-                    self.report(f"held:{nid}", f"Held by the rate limit: {n['name']} ({n['env']}) for {person['name']}.")
-                n["status"] = "held"
-                continue
-            self.send(nid, n, person, text, blocks)
-            sent_hour.append(n)
+            try:
+                if n["status"] == "claimed":
+                    self.recover(nid, n)
+                elif n["status"] in ("pending", "held") and infos is not None and not self.out_of_time():
+                    self.deliver_one(nid, n, infos, sent_hour)
+            except Permanent as e:
+                self.skip(nid, n, str(e))
+            except (Transient, EnvError):
+                continue  # couldn't check or send now; the note stays queued
 
-    def reopen(self, n, why):
-        """Skip a note because its revision isn't running, but let the same PRs be announced if they ship again."""
+    def skip(self, nid, n, why, reopen=False):
         n.update(status="skipped", reason=why)
-        for p in n["prs"]:
-            self.s["noted"].pop(f"{n['item']}|{n['env']}|{n['repo']}|{p['n']}", None)
+        if reopen:  # its revision isn't running: the same PRs may be announced if they ship again
+            for p in n["prs"]:
+                self.s["noted"].pop(f"{n['item']}|{n['env']}|{n['repo']}|{p['n']}", None)
+        self.report(f"skip:{nid}", f"Not sent ({why}): {n.get('name', n['item'])} ({n['env']}).")
+        self.st.ledger(at=self.io.now(), id=nid, status="skipped", item=n["item"], env=n["env"], repo=n["repo"])
+
+    def deliver_one(self, nid, n, infos, sent_hour):
+        now = self.io.now()
+        mode = env_mode(self.cfg, n["project"], n["env"])
+        info = infos.get(n["item"])
+        person = self.recipient(n)
+        img = (self.cfg["projects"][n["project"]].get("images") or {}) if mode else {}
+        boards = {str(b) for i in img.values() if i.get("repo") == n["repo"] for b in i.get("boards", [])}
+        why = None
+        if mode is None:
+            why = "its env or project is switched off"
+        elif mode != n["mode"]:
+            why = "dry_run changed since it was queued"
+        elif not info or info.get("state") != "active":
+            why = "the monday item is gone or archived"
+        elif str(info["creator_id"]) != n["creator"] or str(info["board"]["id"]) != n["board"]:
+            why = "the monday item's creator or board changed"
+        elif n["board"] not in boards:
+            why = "the item's board is not allowed for this repo"
+        elif person is None:
+            why = "its creator isn't in the people map or isn't allowed"
+        if why:
+            return self.skip(nid, n, why)
+        if self.observed.get(n["slot"]) is None:
+            if f"{n['project']}/{n['env']}" not in self.env_ok or n["slot"].rsplit("/", 1)[0] in self.present:
+                return  # env unreadable, or the Deployment is mid-rollout: wait
+            return self.skip(nid, n, "the service is no longer running", reopen=True)
+        cur_sha = self.s["slots"].get(n["slot"], {}).get("sha")
+        if cur_sha != n["sha"] and self.compare_status(n["repo"], n["sha"], cur_sha) != "ahead":
+            return self.skip(nid, n, "rolled back before it was sent", reopen=True)
+        late = n.get("deployed") is not None and now - n["deployed"] > HOUR
+        text, blocks, plain = self.message(n, late)
+        if n["mode"] == "dry":
+            n.update(status="dry")
+            self.lines.append(f"[dry run] would send to {person['name']}:\n{plain}")
+            self.st.ledger(at=now, id=nid, status="dry", item=n["item"], env=n["env"], repo=n["repo"], to=person["slack"])
+            return
+        mine = [x for x in sent_hour if x.get("to") == person["slack"]]
+        limits = self.cfg.get("limits", {})
+        if len(sent_hour) >= limits.get("per_hour", 20) or len(mine) >= limits.get("per_recipient_hour", 5):
+            if n["status"] != "held":
+                self.report(f"held:{nid}", f"Held by the rate limit: {n['name']} ({n['env']}) for {person['name']}.")
+            n["status"] = "held"
+            return
+        self.send(nid, n, person, text, blocks)
+        sent_hour.append(n)
 
     def send(self, nid, n, person, text, blocks):
         try:
@@ -817,6 +853,10 @@ class Run:
             return  # ambiguous: recover() looks for it next run
         if r.get("ok"):
             self.mark_sent(nid, n, r["ts"])
+        elif r.get("error") in ("ratelimited", "internal_error", "fatal_error", "service_unavailable",
+                                "request_timeout"):
+            n.update(status="pending")  # Slack said no for now: definitely not posted, try again next run
+            n.pop("claimed_at", None)
         else:
             n.update(status="failed", reason=r.get("error"))
             self.report(f"failed:{nid}", f"Slack refused the note for {person['name']} ({r.get('error')}).")
@@ -853,8 +893,28 @@ class Run:
                                           f"{n['name']} ({n['env']}). Check July's DM with them.")
 
     # run --------------------------------------------------------------------------------------------------
+    def forget_removed(self):
+        """Drop state of envs and images no longer configured, so re-adding them later starts from a baseline."""
+        live = {f"{pr}/{e}" for pr, p in self.cfg["projects"].items() for e in (p.get("envs") or {})}
+        self.s["modes"] = {k: v for k, v in self.s["modes"].items() if k in live}
+        keep = {}
+        for k, v in self.s["slots"].items():
+            pr, env = k.split("/")[:2]
+            if f"{pr}/{env}" in live and v.get("image", "") in ((self.cfg["projects"][pr].get("images") or {}).keys() | {""}):
+                keep[k] = v
+        self.s["slots"] = keep
+
+    def prune(self):
+        now = self.io.now()
+        self.s["outbox"] = {k: n for k, n in self.s["outbox"].items()
+                            if n["status"] in ("pending", "held", "claimed") or now - n["created"] < 30 * 24 * HOUR}
+        self.s["noted"] = {k: t for k, t in self.s["noted"].items() if now - t < 365 * 24 * HOUR}
+        self.s["reported"] = {k: t for k, t in self.s["reported"].items() if now - t < 90 * 24 * HOUR}
+
     def main(self):
         cfg = self.cfg
+        self.forget_removed()
+        self.prune()
         for project, p in sorted(cfg["projects"].items()):
             for env, ecfg in sorted((p.get("envs") or {}).items()):
                 penv = f"{project}/{env}"
@@ -918,11 +978,14 @@ class Run:
         text = "Release notes:\n" + "\n".join(f"• {slack_escape(l)}" for l in self.lines)
         try:
             ch = self.io.slack("conversations.open", users=self.owner)
-            if ch.get("ok"):
-                self.io.slack("chat.postMessage", channel=ch["channel"]["id"], text=text[:39000],
-                              unfurl_links="false", unfurl_media="false")
+            r = self.io.slack("chat.postMessage", channel=ch["channel"]["id"], text=text[:39000],
+                              unfurl_links="false", unfurl_media="false") if ch.get("ok") else ch
         except Transient as e:
-            print(f"release-notes: owner summary not sent ({e})")
+            r = {"ok": False, "error": str(e)}
+        if r.get("ok"):
+            self.s["reported"].update(self.staged)
+        else:
+            print(f"release-notes: owner summary not sent ({r.get('error')}); its conditions are reported again")
 
 
 def metric(last_ok):

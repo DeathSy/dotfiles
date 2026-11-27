@@ -369,7 +369,8 @@ def release_notes_check(now, mine):
     if not state_dir:
         mine.pop("rn", None)
         return
-    rn = mine.setdefault("rn", {})
+    rn = mine.get("rn") if isinstance(mine.get("rn"), dict) else {}
+    mine["rn"] = rn
     rn["since"] = rn.get("since") or now
     problem, last = None, 0
     try:
