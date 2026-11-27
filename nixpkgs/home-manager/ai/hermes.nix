@@ -122,10 +122,32 @@ let
   # ~/.local/state/inbox-monitor (see hermes/inbox-monitor/README.md).
   inboxMonitor = pkgs.runCommand "inbox-monitor" { } ''
     mkdir -p $out
-    cp ${../../../hermes/inbox-monitor}/{inbox_mcp.py,personal_mcp.py,im,reminders.js,docs_text.js,fetch_gmail.py,deadman.py} $out/
-    chmod 0555 $out/inbox_mcp.py $out/personal_mcp.py $out/im $out/fetch_gmail.py $out/deadman.py
+    cp ${../../../hermes/inbox-monitor}/{inbox_mcp.py,personal_mcp.py,monday_mcp.py,im,reminders.js,docs_text.js,fetch_gmail.py,deadman.py} $out/
+    chmod 0555 $out/inbox_mcp.py $out/personal_mcp.py $out/monday_mcp.py $out/im $out/fetch_gmail.py $out/deadman.py
     chmod 0444 $out/reminders.js $out/docs_text.js
   '';
+  # July chat's read-only monday.com MCP server (hermes/inbox-monitor/monday_mcp.py):
+  # the npm package pinned by hermes/monday-mcp/package-lock.json, installed at
+  # activation with `npm ci --ignore-scripts` (every dependency checked against the
+  # lockfile's integrity hashes) into a folder named by the lockfile's hash, and run
+  # with Nix's Node 22 through a stable link.
+  mondayLock = ../../../hermes/monday-mcp/package-lock.json;
+  mondayRoot = "${home}/.local/share/hermes-monday-mcp";
+  mondayDir = "${mondayRoot}/${builtins.substring 0 16 (builtins.hashFile "sha256" mondayLock)}";
+  mondayNode = "${share}/node/bin/node";
+  # The only tools Hermes registers (an allowlist, so a server that ignored its
+  # read-only mode would still expose no write tool): 3.3.1's read-only tool list,
+  # live-checked 2026-11-27, minus submit_bug_or_feature_request (it files reports
+  # with monday's product team). Re-check after changing the lockfile.
+  mondayTools = [
+    "all_api_read" "all_widgets_schema" "board_insights" "check_template_status" "fetch_custom_activity"
+    "fetch_file_content" "get_assets" "get_automation_runs" "get_automation_statistics" "get_board_activity"
+    "get_board_info" "get_board_items_page" "get_board_schema" "get_column_type_info" "get_form"
+    "get_full_board_data" "get_monday_dev_sprints_boards" "get_monday_knowledge" "get_object_schemas"
+    "get_sprint_summary" "get_sprints_metadata" "get_updates" "get_user_context" "link_board_items_workflow"
+    "list_automations" "list_users_and_teams" "list_workspaces" "read_docs" "search" "workspace_info"
+  ];
+
   # July's coding tasks in herdr (hermes/inbox-monitor/july_task.py): the CLI July
   # runs from its terminal and the sessions post with, and its launchd monitor.
   # The owner and colleague ids are already in the store (secrets helper, config check).
@@ -246,6 +268,16 @@ let
     # The owner's own data tools for chat (owner's choice: unmasked Slack-as-owner,
     # Gmail, Reminders in any list, GitHub PRs). No monitor bookkeeping in it.
     (eq [ "mcp_servers" "personal" ] (mcpServer "personal_mcp.py"))
+    # monday.com for chat, read-only (owner's choice 2026-11-27: colleagues may read
+    # what he can see on monday). Never for cron jobs: platform_toolsets.cron stays
+    # [mcp-inbox].
+    (eq [ "mcp_servers" "monday" ] {
+      command = "/usr/bin/python3";
+      args = [ "-I" "${share}/code/monday_mcp.py" ];
+      env = { MONDAY_MCP_DIR = mondayDir; MONDAY_MCP_NODE = mondayNode; PATH = "/usr/bin:/bin"; };
+      timeout = 120;
+      tools = { include = mondayTools; };
+    })
     # Naming servers makes a platform's list an allowlist: the monitor's inbox
     # server stays cron-only, chat keeps its preset plus the personal server
     # (and whatever else the owner adds from the dashboard).
@@ -253,7 +285,7 @@ let
   ] ++ lib.concatMap (p: [
     # A platform without its own list gets EVERY enabled MCP server (inbox too),
     # so each chat surface Hermes has (acp, tui, webhook included) gets a list.
-    { path = [ "platform_toolsets" p ]; op = "contains"; value = [ "hermes-${lib.replaceStrings [ "_" ] [ "-" ] p}" "mcp-personal" ]; auto = true; }
+    { path = [ "platform_toolsets" p ]; op = "contains"; value = [ "hermes-${lib.replaceStrings [ "_" ] [ "-" ] p}" "mcp-personal" "mcp-monday" ]; auto = true; }
     { path = [ "platform_toolsets" p ]; op = "excludes"; value = [ "mcp-inbox" ]; auto = true; }
   ]) chatPlatforms ++ [
     # The monitor's skill and the chat skills (stable links; extra dirs too).
@@ -356,6 +388,7 @@ let
     hermes_root = "${hermesHome}/hermes-agent";
     chat_platforms = chatPlatforms ++ [ "cron" ];
     cron_only_server = "inbox";
+    chat_only_servers = [ "monday" ];
     dashboard_port = if cfg.dashboardPublicUrl != null then dashboardPort else null;
     api_port = if cfg.apiServer then apiPort else null;
   });
@@ -378,6 +411,7 @@ in
     home.file = {
       ".local/bin/hermes-secrets".source = secretsHelper;
       ".local/share/hermes-inbox/code".source = inboxMonitor;
+      ".local/share/hermes-inbox/node".source = pkgs.nodejs_22;
       ".local/share/hermes-inbox/skills".source = skillsDir;
       ".local/share/hermes-inbox/chat-skills".source = chatSkillsDir;
     } // lib.listToAttrs (lib.imap0 (i: dir: lib.nameValuePair ".local/share/hermes-inbox/extra-skills/${toString i}" {
@@ -437,9 +471,29 @@ in
       };
     };
 
+    # The monday MCP package: installed once per lockfile, older installs removed.
+    home.activation.hermesMondayMcp = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
+      if [ -z "''${DRY_RUN_CMD:-}" ] && [ ! -f ${mondayDir}/.installed ]; then
+        mkdir -p ${mondayRoot}
+        tmp=$(mktemp -d ${mondayRoot}/.new.XXXXXX)
+        cp ${../../../hermes/monday-mcp/package.json} "$tmp/package.json"
+        cp ${mondayLock} "$tmp/package-lock.json"
+        chmod u+w "$tmp"/package*.json
+        if (cd "$tmp" && PATH=${pkgs.nodejs_22}/bin:/usr/bin:/bin ${pkgs.nodejs_22}/bin/npm ci --ignore-scripts --omit=dev --no-audit --no-fund --loglevel=error); then
+          touch "$tmp/.installed"
+          rm -rf ${mondayDir}
+          mv "$tmp" ${mondayDir}
+          find ${mondayRoot} -mindepth 1 -maxdepth 1 ! -path ${mondayDir} -exec rm -rf {} +
+        else
+          rm -rf "$tmp"
+          warnEcho "hermes: monday MCP install failed (npm ci); July chat has no monday tools until the next rebuild"
+        fi
+      fi
+    '';
+
     # Our config rules into the live config.yaml/.env at every rebuild (replaces
     # the Nix module's deep merge). Skipped until Hermes is installed.
-    home.activation.hermesConfig = lib.hm.dag.entryAfter [ "linkGeneration" "hermesKeychain" ] ''
+    home.activation.hermesConfig = lib.hm.dag.entryAfter [ "linkGeneration" "hermesKeychain" "hermesMondayMcp" ] ''
       if [ -z "''${DRY_RUN_CMD:-}" ] && [ -f ${hermesHome}/config.yaml ]; then
         ${configCheck}/bin/hermes-config-check --fix --quiet \
           || warnEcho "hermes: hermes-config-check reports problems (above)"

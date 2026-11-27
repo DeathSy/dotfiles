@@ -1,0 +1,7 @@
+{
+  "name": "hermes-monday-mcp",
+  "private": true,
+  "dependencies": {
+    "@mondaydotcomorg/monday-api-mcp": "3.3.1"
+  }
+}

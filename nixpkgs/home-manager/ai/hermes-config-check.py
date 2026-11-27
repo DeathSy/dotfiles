@@ -329,6 +329,30 @@ if cfg is not None:
             problems.append(f"the {spec['cron_only_server']} MCP server resolves for chat platform(s) {', '.join(leaking)}")
         if spec["cron_only_server"] not in resolved.get("cron", []):
             problems.append(f"cron no longer resolves the {spec['cron_only_server']} MCP server (the monitor needs it)")
+        for server in spec.get("chat_only_servers", []):
+            if server in resolved.get("cron", []):
+                problems.append(f"the {server} MCP server resolves for cron jobs (it is for chat only)")
+
+# ── cron jobs ───────────────────────────────────────────────────────────────
+# A job whose own enabled_toolsets names no MCP server (and no `no_mcp`) gets EVERY enabled MCP server
+# (Hermes' cron scheduler, _merge_mcp_into_per_job_toolsets): chat-only servers and the owner's personal
+# data tools would reach an unattended run. Reported, not changed (jobs belong to Hermes and the owner).
+if cfg is not None:
+    try:
+        with open(os.path.join(home, "cron", "jobs.json")) as f:
+            jobs_doc = json.load(f)
+        jobs = jobs_doc.get("jobs") if isinstance(jobs_doc, dict) else jobs_doc
+    except (OSError, ValueError):
+        jobs = []
+    servers = set((cfg.get("mcp_servers") or {}) if isinstance(cfg.get("mcp_servers"), dict) else {})
+    names = servers | {f"mcp-{x}" for x in servers} | {"no_mcp"}
+    for job in jobs if isinstance(jobs, list) else []:
+        if not isinstance(job, dict) or job.get("no_agent") or not job.get("enabled", True):
+            continue
+        own = job.get("enabled_toolsets")
+        if isinstance(own, list) and own and not set(map(str, own)) & names:
+            problems.append(f"cron job {job.get('name')!r} gets every MCP server (its toolsets name none); "
+                            f"add `no_mcp` (or the servers it needs) to its enabled_toolsets")
 
 # ── runtime ─────────────────────────────────────────────────────────────────
 uid = os.getuid()
