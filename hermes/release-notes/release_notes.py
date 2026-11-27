@@ -282,9 +282,8 @@ class Run:
         self.owner = cfg["owner_slack_id"]
         self.owner_monday = str((self.by_slack.get(self.owner) or {}).get("monday") or "")
         self.account = cfg["monday_account"]
-        self.lines = []          # summary lines for the owner
+        self.lines = []          # summary lines for the owner: [condition key or None, text]
         self.staged = {}         # condition keys of this run's lines; marked reported once the summary is posted
-        self.keyed = set()       # lines that report() re-creates by itself if the summary fails
         self.observed = {}       # slot key -> observation, this run
         self.present = set()     # project/env/ns/deployment seen in a successful listing (settled or not)
         self.synced = False      # monday index refreshed this run
@@ -301,8 +300,7 @@ class Run:
             if key in self.staged or last and (repeat is None or self.io.now() - last < repeat):
                 return
             self.staged[key] = self.io.now()
-            self.keyed.add(text)
-        self.lines.append(text)
+        self.lines.append([key, text])
 
     def age(self, key, first_key, text):
         """Track how long something has been failing; report after STUCK, then daily."""
@@ -865,7 +863,7 @@ class Run:
         text, blocks, plain = self.message(n, late)
         if n["mode"] == "dry":
             n.update(status="dry")
-            self.lines.append(f"[dry run] would send to {person['name']}:\n{plain}")
+            self.lines.append([None, f"[dry run] would send to {person['name']}:\n{plain}"])
             self.st.ledger(at=now, id=nid, status="dry", item=n["item"], env=n["env"], repo=n["repo"], to=person["slack"])
             return
         mine = [x for x in sent_hour if x.get("to") == person["slack"]]
@@ -883,6 +881,8 @@ class Run:
             ch = self.io.slack("conversations.open", users=person["slack"])
         except Transient:
             return
+        if ch.get("error") == "ratelimited":
+            return
         if not ch.get("ok"):
             self.report(f"open:{nid}", f"Couldn't open a DM with {person['name']} ({ch.get('error')}); note not sent.")
             return
@@ -898,10 +898,10 @@ class Run:
             return  # ambiguous: recover() looks for it next run
         if r.get("ok"):
             self.mark_sent(nid, n, r["ts"])
-        elif r.get("error") in ("ratelimited", "service_unavailable"):
+        elif r.get("error") == "ratelimited":
             n.update(status="pending")  # refused for now, nothing was posted: try again next run
             n.pop("claimed_at", None)
-        elif r.get("error") in ("internal_error", "fatal_error", "request_timeout"):
+        elif r.get("error") in ("internal_error", "fatal_error", "request_timeout", "service_unavailable"):
             return  # may have been posted after all: recover() decides from the DM history
         else:
             n.update(status="failed", reason=r.get("error"))
@@ -917,7 +917,7 @@ class Run:
             pass
         n.update(status="sent", ts=msg_ts, permalink=link)
         p = self.by_slack.get(n["to"], {})
-        self.lines.append(f"Sent to {p.get('name', n['to'])}: {n['name']} ({n['env']}) {link or ''}".rstrip())
+        self.lines.append([None, f"Sent to {p.get('name', n['to'])}: {n['name']} ({n['env']}) {link or ''}".rstrip()])
         self.st.ledger(at=self.io.now(), id=nid, status="sent", item=n["item"], env=n["env"], repo=n["repo"],
                        to=n["to"])
 
@@ -929,6 +929,9 @@ class Run:
                                   include_all_metadata="true", limit="200", cursor=cursor)
             except Transient:
                 return
+            if r.get("error") in ("ratelimited", "service_unavailable", "internal_error", "fatal_error",
+                                  "request_timeout"):
+                return  # try again next run
             if not r.get("ok"):
                 self.report(f"history:{r.get('error')}", f"Can't read July's DMs to check sent notes "
                                                           f"({r.get('error')}); check the bot's im:history scope.")
@@ -1039,24 +1042,39 @@ class Run:
         metric(self.s["last_ok_at"])
 
     def summary(self):
-        lines = (self.s.get("unsent_lines") or []) + self.lines
+        """Post [key, text] lines to the owner: last run's unposted ones first (unless reported again this run), at
+        most 100 lines / 35k chars per message; the rest waits for the next run. Keys are marked reported only
+        once their line was posted."""
+        carried = [l for l in self.s.get("unsent", []) if not (l[0] and l[0] in self.staged)]
+        lines = carried + self.lines
         if not lines:
+            self.s["unsent"] = []
             return
-        if len(lines) > 100:
-            lines = lines[:50] + [f"… {len(lines) - 100} more lines left out …"] + lines[-50:]
-        text = "Release notes:\n" + "\n".join(f"• {slack_escape(l)}" for l in lines)
+        batch, size = [], 0
+        for l in lines:
+            if len(batch) >= 100 or size + len(l[1]) > 35000:
+                break
+            batch.append(l)
+            size += len(l[1]) + 4
+        rest = lines[len(batch):] if batch else lines[1:]
+        if not batch:  # a single oversized line
+            batch = [[lines[0][0], lines[0][1][:35000]]]
+        text = "Release notes:\n" + "\n".join(f"• {slack_escape(t)}" for _, t in batch)
+        if rest:
+            text += f"\n• … {len(rest)} more in the next summary."
         try:
             ch = self.io.slack("conversations.open", users=self.owner)
-            r = self.io.slack("chat.postMessage", channel=ch["channel"]["id"], text=text[:39000],
+            r = self.io.slack("chat.postMessage", channel=ch["channel"]["id"], text=text,
                               unfurl_links="false", unfurl_media="false") if ch.get("ok") else ch
         except Transient as e:
             r = {"ok": False, "error": str(e)}
         if r.get("ok"):
-            self.s["reported"].update(self.staged)
-            self.s["unsent_lines"] = []
+            now = self.io.now()
+            self.s["reported"].update({k: now for k, _ in batch if k})
+            self.s["unsent"] = rest[-300:]
         else:
-            self.s["unsent_lines"] = [l for l in lines if l not in self.keyed][-200:]
-            print(f"release-notes: owner summary not sent ({r.get('error')}); its conditions are reported again")
+            self.s["unsent"] = lines[-300:]
+            print(f"release-notes: owner summary not sent ({r.get('error')}); its lines wait for the next run")
 
 
 def metric(last_ok):

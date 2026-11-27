@@ -703,6 +703,40 @@ class Review(Base):
         drop = r.reverts("org/svc", prs, "qa")
         self.assertEqual(drop, {5, 6, 8})
 
+    def test_one_shot_line_survives_failed_summary(self):
+        self.io.bodies[7] = ""                       # no task: a one-shot "no monday task found" line
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: {"ok": False, "error": "x"} if m == "chat.postMessage" else real(m, **kw)
+        self.run_once()
+        self.io.slack = real
+        self.run_once()
+        self.assertIn("no monday task found", self.notes_to(OWNER)[-1]["text"])
+        self.run_once()
+        self.assertEqual(sum("no monday task found" in p["text"] for p in self.notes_to(OWNER)), 1)
+
+    def test_history_429_on_old_claim_keeps_it_claimed(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.io.slack_fail = "transient"
+        self.run_once()
+        self.io.slack_fail = None
+        self.io.t += 2 * 3600                        # the claim is now older than the unknown window
+        real = self.io.slack
+        self.io.slack = lambda m, **kw: {"ok": False, "error": "ratelimited"} if m == "conversations.history" else real(m, **kw)
+        self.run_once()
+        self.assertEqual([n["status"] for n in self.state()["outbox"].values()], ["claimed"])
+
+    def test_long_summary_is_split_across_runs(self):
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        for i in range(150):
+            r.report(f"k{i}", f"line {i}")
+        r.summary()
+        self.assertEqual(len(r.s["unsent"]), 50)
+        self.assertNotIn("k120", r.s["reported"])
+        self.assertIn("k10", r.s["reported"])
+
 
 class SlackIO(unittest.TestCase):
     def test_http_429_is_ratelimited(self):
