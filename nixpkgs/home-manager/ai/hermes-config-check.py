@@ -358,6 +358,9 @@ if cfg is not None:
         if not isinstance(job, dict) or job.get("no_agent") or not job.get("enabled", True):
             continue
         own = job.get("enabled_toolsets")
+        if isinstance(own, str) and own:  # Hermes reads a string as a list of its characters: every MCP server
+            problems.append(f"cron job {job.get('name')!r} has enabled_toolsets as a string, not a list")
+            continue
         if not isinstance(own, list) or not own:
             continue
         own = set(map(str, own))

@@ -61,8 +61,9 @@ class Start(unittest.TestCase):
         self.assertIn(("inheritable", 3, True), self.calls)
         self.assertIn(("chdir", "/usr"), self.calls)
         _, node, argv, env = [c for c in self.calls if c[0] == "execve"][0]
-        self.assertEqual(argv[:4], [self.node, "--require", self.preload, self.m.ENTRY])
-        self.assertEqual(argv[4:], ["--read-only", "true", "--mode", "api", "--enable-dynamic-api-tools", "false"])
+        self.assertEqual(argv[:5], [self.node, "--disable-sigusr1", "--require", self.preload, self.m.ENTRY])
+        self.assertEqual(argv[5:], ["--read-only", "true", "--mode", "api", "--enable-dynamic-api-tools", "false"])
+        self.assertEqual(env["HOME"], "/usr")  # the read-only work folder, not the user's home
         self.assertNotIn("secret-token", " ".join(argv) + " ".join(env.values()))
         self.assertNotIn("MONDAY_TOKEN", env)
         self.assertEqual(env["MONDAY_READONLYMODE"], "true")

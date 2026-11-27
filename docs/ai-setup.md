@@ -548,7 +548,7 @@ default plugins.
   he can see on monday. The package is pinned by `hermes/monday-mcp/package-lock.json` and installed at
   activation with `npm ci --ignore-scripts` (integrity-checked, an empty npmrc, the public registry) into
   `~/.local/share/hermes-monday-mcp/<lock hash>`, made read-only, and `current` is switched to it only after a
-  successful install (the previous one is kept). It runs on Nix's Node 22.
+  successful install (the one before stays until the next lockfile change). It runs on Nix's Node 22.
   - Read-only, three ways: the server's read-only API mode (`--read-only true` etc. plus the `MONDAY_*`
     variables: its parser ignores a bare `--read-only`, found live) registers only READ tools; `all_api_read`
     refuses a plain mutation; Hermes' `tools.include` allows 30 read tools (not
@@ -556,10 +556,16 @@ default plugins.
     again (MCP `tools/list` through the wrapper) and update the allowlist in `hermes.nix`.
   - The token: the wrapper's paths are fixed at build time; it reads the Keychain itself and hands the token to
     node on fd 3 (`monday_preload.cjs`), so it is not in argv, config.yaml or the exec environment (`ps eww`,
-    checked live). The server runs from a read-only store folder (no `.env` to load) with the API endpoint
-    pinned. The smart approver escalates reading other processes' environments and running MCP server scripts
-    by hand. The token itself is full read-write and chat terminals can still ask for the Keychain item
-    (escalated to the owner).
+    checked live). The server runs from a read-only store folder, also its HOME (no `.env` to load, no
+    `~/.node_modules`), with the API endpoint pinned, `encoding` and `supports-color` pinned in the lockfile
+    (the bundle tries to load them; unpinned, Node would search folders up to the home), and
+    `--disable-sigusr1` (no inspector by signal). The token itself is full read-write.
+  - Accepted risk (owner, 2026-11-27, docs-only instead of terminal deny rules): July's terminal can read the
+    Keychain item (`security find-generic-password`, created with `-T /usr/bin/security`, so no prompt), a
+    process's environment, or start the wrapper by hand, without any approval: the smart approver only sees
+    commands Hermes' detector flags, and these aren't. So a colleague, or text in a monday item, update or form
+    that tricks July, can get the read-write token into chat. The smart_policy lines on these only apply if a
+    command is flagged for another reason.
   - Owner decisions (2026-11-27), against the reviewers' advice: keep `all_api_read` (a document with a query
     and a mutation passes its own check, so only monday's server stops it; it can read the user's
     email-to-board token), and leave the `iso-docs-sync` cron job as it is (its toolsets name no MCP server, so

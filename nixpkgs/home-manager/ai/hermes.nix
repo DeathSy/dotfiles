@@ -313,6 +313,7 @@ let
       "reading secrets (security find-generic-password, pass show, ~/.ssh, .env files, cloud credentials, another"
       "process's environment such as `ps e`, `ps eww`, `ps -E`, and running an MCP server script such as"
       "monday_mcp.py, personal_mcp.py or inbox_mcp.py by hand);"
+      # Only reached for commands Hermes' detector flags; these usually aren't (docs/ai-setup.md, monday).
       "package or tool installs; git push, merge or tag; and anything that changes a cluster, cloud or database"
       "(kubectl apply/delete/edit/scale/patch/exec/rollout, helm, terraform apply, aws/gcloud writes, SQL writes)."
       # The owner's decision: July's task CLI runs without him (it enforces its own allowlist, cap and
@@ -492,10 +493,10 @@ in
           if (cd "$tmp" && PATH=${pkgs.nodejs_22}/bin:/usr/bin:/bin ${pkgs.nodejs_22}/bin/npm ci --ignore-scripts \
                 --omit=dev --no-audit --no-fund --loglevel=error --userconfig ${pkgs.writeText "npmrc-user" ""} \
                 --globalconfig ${pkgs.writeText "npmrc-global" ""} \
-                --registry https://registry.npmjs.org/); then
+                --registry https://registry.npmjs.org/ --fetch-retries=1 --fetch-timeout=60000); then
             touch "$tmp/.installed"
             chmod -R a-w "$tmp"
-            [ -e ${mondayDir} ] && chmod -R u+w ${mondayDir} && rm -rf ${mondayDir}
+            if [ -e ${mondayDir} ]; then chmod -R u+w ${mondayDir} && rm -rf ${mondayDir} || warnEcho "hermes: could not replace ${mondayDir}"; fi
             mv "$tmp" ${mondayDir}
           else
             chmod -R u+w "$tmp"; rm -rf "$tmp"

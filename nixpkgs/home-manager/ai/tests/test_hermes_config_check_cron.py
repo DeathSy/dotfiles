@@ -55,6 +55,11 @@ class CronJobs(unittest.TestCase):
         exec(BLOCK, ns)
         self.assertEqual(len(ns["problems"]), 1)
 
+    def test_string_toolsets_are_reported(self):
+        out = self.problems([{"name": "s", "enabled_toolsets": "terminal"}])
+        self.assertEqual(len(out), 1)
+        self.assertIn("string", out[0])
+
     def test_job_naming_monday_is_reported(self):
         for toolsets in (["mcp-monday"], ["monday", "terminal"]):
             out = self.problems([{"name": "x", "enabled_toolsets": toolsets}])

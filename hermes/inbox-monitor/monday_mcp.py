@@ -52,8 +52,10 @@ def main():
         os.close(r)
     os.set_inheritable(3, True)
     os.chdir(WORKDIR)
-    env = dict(ENV, HOME=os.path.expanduser("~"))
-    os.execve(NODE, [NODE, "--require", PRELOAD, ENTRY] + ARGS, env)
+    # HOME is the read-only store folder too: Node's module search ($HOME/.node_modules) and anything that
+    # writes to ~ find nothing of the user's. --disable-sigusr1: a same-user `kill -USR1` can't open the inspector.
+    env = dict(ENV, HOME=WORKDIR)
+    os.execve(NODE, [NODE, "--disable-sigusr1", "--require", PRELOAD, ENTRY] + ARGS, env)
 
 
 if __name__ == "__main__":
