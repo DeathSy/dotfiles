@@ -358,6 +358,40 @@ def main():
                 mine["alerted"] = False
 
     save(mine)
+    release_notes_check(now, mine)
+    save(mine)
+
+
+def release_notes_check(now, mine):
+    """Release notes (release-notes.nix sets RELEASE_NOTES_STATE): DM once when no run has completed for an hour,
+    once when it recovers. A run that only waited for an expired AWS login still counts as complete."""
+    state_dir = os.environ.get("RELEASE_NOTES_STATE")
+    if not state_dir:
+        mine.pop("rn", None)
+        return
+    rn = mine.get("rn") if isinstance(mine.get("rn"), dict) else {}
+    mine["rn"] = rn
+    rn["since"] = rn.get("since") or now
+    problem, last = None, 0
+    try:
+        with open(os.path.join(state_dir, "state.json")) as f:
+            st = json.load(f)
+        last = st.get("last_ok_at") or 0 if isinstance(st, dict) else 0
+        if not isinstance(last, (int, float)):
+            raise ValueError
+    except FileNotFoundError:
+        last = 0
+    except (OSError, ValueError):
+        problem = "its state.json can't be read"
+    late = problem is not None or now - max(last, rn["since"]) > LATE
+    if late and not rn.get("alerted"):
+        why = problem or ("no complete run since "
+                          + (time.strftime("%d %b %H:%M", time.localtime(last)) if last else "it was installed"))
+        if send(f"Release notes: {why}. See ~/Library/Logs/release-notes.log on garage-hq."):
+            rn["alerted"] = True
+    elif not late and rn.get("alerted"):
+        if send("Release notes recovered."):
+            rn["alerted"] = False
 
 
 def save(mine):

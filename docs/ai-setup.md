@@ -1178,3 +1178,94 @@ default plugins.
 - **Logs:** `~/Library/Logs/hermes-agent{,.err}.log` (capped at 5 MB by the
   prune job), `~/Library/Logs/inbox-monitor-deadman.log`, `~/.hermes/logs/`
   (rotated by Hermes).
+
+## Release notes (garage-hq)
+
+`nixpkgs/home-manager/ai/release-notes.nix` (imported by `garage-hq.nix`), code
+`hermes/release-notes/release_notes.py`, tests
+`/usr/bin/python3 -I -B hermes/release-notes/tests/test_release_notes.py`.
+A launchd job (`com.ksotis.release-notes`, every 10 minutes) DMs a fixed Thai
+release note, as July (bot token), to the creator of each monday task whose PR
+reached an env. No model is in the path; the owner chose automatic sending
+without approval (2026-11-27). Values (envs, images, boards, people) come from
+the private overlay (`dotfiles.ai.releaseNotes`).
+
+- **What runs:** per env and namespace, `kubectl get deployments`,
+  `replicasets` and `pods` (read-only). A Deployment counts only when fully
+  rolled out (all replicas updated, available and ready, no
+  ProgressDeadlineExceeded) and only pods of its current ReplicaSet are read.
+  Slots are containers and image volumes whose image repository is listed
+  under `images`. Tag to commit: semver -> the app repo's tag `vX.Y.Z` (or
+  `X.Y.Z`); `<sha>`, `<sha>-manual`, `<sha>-<digits>` -> that commit; a mutable
+  container tag (`latest`) -> the pod's image digest looked up in ECR (`aws ecr
+  describe-images`, the env's profile) for its sha tag. A mutable image-volume
+  ref is reported once and never announced. Seen at install (2026-11-27): mac
+  dev runs several node services from `latest` image volumes and some `latest`
+  images without a sha tag in ECR; digital-portal dev/uat run `<sha>-manual`
+  images built from commits not on GitHub; mac-mantis, mac-service-portal and
+  sanction-scanner have no release tags. None of these get notes until their
+  images carry a resolvable tag. A `<tag>@sha256:` pin must agree with the
+  registry (the tag must be one of the digest's ECR tags).
+- **What shipped:** the first sighting of a slot is a baseline (no back-fill;
+  switching an env on/off or dry_run on/off rebaselines it). When the commit
+  moves forward: commits old..new (compare API, paginated, at most 500), PRs
+  via `commits/{sha}/pulls` with `merged_at` and the merge commit in range;
+  `paths` globs filter a monorepo image's PRs (from the repo's own build rules);
+  reverts cancel their original (GitHub's `Reverts owner/repo#N` body ref, or a
+  unique title; a revert of a revert brings it back). A rollback or a jump to
+  an unrelated commit is reported, not announced. Squashed sub-PRs and
+  cherry-picks are not seen. Known revert gaps (rare, fail toward a missing or
+  extra note): a revert plus its re-revert in one deploy when the original
+  shipped earlier leaves the original's queued note cancelled; a plain `git
+  revert` of a plain revert still drops the PR, and one aimed at an earlier
+  deploy doesn't cancel that deploy's queued note; image volumes pinned as
+  `tag@digest` trust the tag.
+- **PR -> task:** the PR description as it was at merge time
+  (`userContentEdits`). A `monday: <url>` line wins; otherwise exactly one
+  monday item link. Otherwise one update on an allowed board that contains the
+  PR URL and was written by the owner or the PR's author. Promotion PRs
+  (head `main`/`develop`/`release/*`…) are never bound (one summary line). Each
+  image lists its allowed boards. Zero or several matches -> owner summary, no
+  note. Known gap: a monorepo PR that links a task but touches none of an
+  image's `paths` is dropped without a line. The update-author path needs the
+  people map's `github` logins; without them only the owner's updates count.
+- **Recipient:** the item's creator via the people map (monday id -> Slack id),
+  which must be the owner or a colleague (checked at build time and at send
+  time). Unmapped creators are reported, never redirected.
+- **Sending:** one note per (item, env, repo, PR); a bot DM with rich-text
+  blocks (no mrkdwn, link hosts limited to monday and github.com) and an
+  escaped plain fallback, previews off. Before each send it re-checks the
+  flags, the item (still active, same creator and board), the recipient, and
+  that the service still runs that commit or a newer one. If something can't
+  be checked (monday down, cluster unreadable) the note waits; it is dropped
+  only on a definite no. A rollback before sending re-opens the PRs. Rate
+  limits: 20 notes/hour, 5 per recipient/hour (held notes are reported). A
+  post whose outcome is unclear is matched later by its message metadata in
+  the DM history, never re-sent; after an hour it is reported as unknown.
+- **Owner summary:** one English DM per run when something happened: sent
+  notes with permalinks, dry-run previews, unmatched PRs, conflicts, expired
+  logins (`aws sso login`, at most every 12 h per env), stuck items (after 6 h,
+  then daily). Each condition once.
+- **Dry run:** `dryRun` (default true), per project `dry_run`, per env
+  `dry_run`. PCS stays dry until its `build-push.sh` refuses to build from a
+  dirty tree and a Helm release-status gate exists (its sha tags can carry
+  uncommitted changes; a Helm rollback can follow one Ready service).
+- **Expired AWS SSO (owner's choice):** the job waits; notes arrive after the
+  next `aws sso login`, marked "(แจ้งช้า)" when the deploy is over an hour old.
+- **Secrets:** pass `hermes/monday-api-token` -> Keychain
+  `hermes-agent/monday-api-token` (read inside the process; GraphQL queries
+  only, asserted in code), the bot token, the owner's `gh` login (GET and
+  query-only GraphQL), the kubeconfig's AWS profiles.
+- **State:** `~/.local/state/release-notes/` (0700): `state.json` (slots,
+  outbox, dedupe, reported conditions, monday index), `ledger.jsonl` (ids
+  only), `.lock`. Heartbeat: `release_notes_last_ok_timestamp` in node_exporter's
+  textfile dir, and the dead-man DMs the owner when no run has completed for
+  an hour. Log: `~/Library/Logs/release-notes.log`.
+- **Accepted risk:** the job runs as the owner's user, so a colleague's July
+  chat terminal could edit its state (it could already DM anyone as July
+  through the personal MCP). Flags, limits, targets, boards and the people map
+  are Nix-built, so a chat can't flip dry_run or remap a recipient in place.
+  The people map (names, Slack ids, monday ids, GitHub logins) is in the
+  world-readable Nix store, like the private overlay's other ids. monday
+  personal tokens are full read-write and readable from the Keychain by chat
+  terminals: "read-only" is code hygiene, not a boundary.
