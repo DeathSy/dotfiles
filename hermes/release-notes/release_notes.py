@@ -956,8 +956,12 @@ class Run:
         now = self.io.now()
         if n.get("standby"):
             states = {(self.s["outbox"].get(t) or {}).get("status") for t in n["standby"]}
-            if states & {"sent", "unknown", "dry", None}:  # None: the thread note was pruned long ago
+            if states & {"sent", "unknown", "dry"}:
                 n.update(status="covered", reason="the same person got it in the task thread")
+                return
+            if None in states:  # the thread note was pruned long ago: don't risk a duplicate
+                n.update(status="covered", reason="its thread note is no longer on record")
+                self.report(f"skip:{nid}", f"Not sent (its thread note is no longer on record): {self.title(n)} ({n['env']}).")
                 return
             if states & {"pending", "held", "claimed"}:
                 return  # wait for the thread note
