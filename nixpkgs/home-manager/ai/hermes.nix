@@ -46,6 +46,8 @@ let
     "inbox-monitor/slack-user-token" = "hermes/slack-user-token";
     "hermes-agent/api-server-key" = "hermes/api-server-key";
     "hermes-agent/dashboard-session-token" = "hermes/dashboard-session-token";
+    # monday.com personal API token: release notes (GraphQL queries only) and July chat's monday MCP.
+    "hermes-agent/monday-api-token" = "hermes/monday-api-token";
   };
   # Environment variable -> Keychain account (service hermes-agent), for Hermes.
   hermesEnv = {

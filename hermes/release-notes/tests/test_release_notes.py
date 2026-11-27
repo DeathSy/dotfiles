@@ -1,0 +1,403 @@
+#!/usr/bin/python3 -I
+"""Tests for release_notes.py with fake kubectl, ECR, GitHub, monday and Slack.
+
+Run: /usr/bin/python3 -I -B hermes/release-notes/tests/test_release_notes.py
+"""
+import copy, json, os, sys, tempfile, unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import release_notes as rn  # noqa: E402
+
+OWNER, ALICE, BOB = "UOWNER", "UALICE", "UBOB"
+T0 = 1_800_000_000.0
+SHA = {k: (k * 40)[:40] for k in "abcdef"}
+
+
+def config(dry_run=False, envs=None):
+    return {
+        "dry_run": dry_run, "owner_slack_id": OWNER, "allowed_slack_ids": [OWNER, ALICE, BOB],
+        "monday_account": "acme", "limits": {"per_hour": 20, "per_recipient_hour": 5},
+        "people": [{"name": "Owner", "slack": OWNER, "monday": "1", "github": "owner"},
+                   {"name": "Alice", "slack": ALICE, "monday": "2", "github": "alice"},
+                   {"name": "Bob", "slack": BOB, "monday": "3", "github": "bob"}],
+        "projects": {"mac": {"envs": envs or {"qa": {"context": "ctx", "namespaces": ["ns"], "aws_profile": "p",
+                                                     "aws_region": "r"}},
+                             "images": {"svc": {"repo": "org/svc", "boards": [10]}}}},
+    }
+
+
+def deployment(tag, digest="sha256:d1", replicas=1, gen=1, rev="1", volume=None):
+    containers = [{"name": "svc", "image": f"123.dkr.ecr.r.amazonaws.com/svc:{tag}"}]
+    vols = []
+    if volume:
+        containers = [{"name": "svc", "image": "public.ecr.aws/node:22@sha256:base"}]
+        vols = [{"name": "app", "image": {"reference": f"123.dkr.ecr.r.amazonaws.com/svc:{volume}"}}]
+    return {"metadata": {"name": "svc", "uid": "D1", "generation": gen,
+                         "annotations": {"deployment.kubernetes.io/revision": rev}},
+            "spec": {"replicas": replicas, "template": {"spec": {"containers": containers, "volumes": vols}}},
+            "status": {"observedGeneration": gen, "replicas": replicas, "updatedReplicas": replicas,
+                       "availableReplicas": replicas, "readyReplicas": replicas,
+                       "conditions": [{"type": "Progressing", "reason": "NewReplicaSetAvailable"}]}}
+
+
+def cluster(tag, digest="sha256:d1", rev="1", replicas=1, volume=None):
+    d = deployment(tag, digest, replicas=replicas, rev=rev, volume=volume)
+    rs = {"metadata": {"uid": f"RS{rev}", "creationTimestamp": "2027-01-15T08:00:00Z",
+                       "annotations": {"deployment.kubernetes.io/revision": rev},
+                       "ownerReferences": [{"uid": "D1"}]}}
+    pods = [{"metadata": {"ownerReferences": [{"uid": f"RS{rev}"}]},
+             "status": {"phase": "Running", "startTime": "2027-01-15T08:00:00Z",
+                        "conditions": [{"type": "Ready", "status": "True"}],
+                        "containerStatuses": [{"name": "svc", "imageID": f"x/svc@{digest}"}]}}
+            for _ in range(replicas)]
+    return {"deployments": {"items": [d]}, "replicasets": {"items": [rs]}, "pods": {"items": pods}}
+
+
+class FakeIO:
+    def __init__(self):
+        self.t = T0
+        self.cluster = cluster("1.0.0")
+        self.kube_error = None
+        self.ecr = {}
+        self.tags = {"v1.0.0": SHA["a"], "v1.1.0": SHA["b"], "v1.2.0": SHA["c"]}
+        self.order = [SHA["a"], SHA["b"], SHA["c"], SHA["d"]]   # linear history
+        self.pulls = {}        # commit sha -> [pr]
+        self.bodies = {}       # pr number -> body
+        self.updates = {10: []}
+        self.items_ = {"500": {"id": "500", "name": "Faster *KYC* <!here>", "creator_id": "2", "state": "active",
+                               "board": {"id": "10"}}}
+        self.posts, self.slack_fail, self.monday_fail = [], None, False
+
+    def now(self):
+        return self.t
+
+    def kubectl(self, ctx, ns, kind):
+        if self.kube_error:
+            raise rn.EnvError(self.kube_error)
+        return copy.deepcopy(self.cluster[kind])
+
+    def ecr_tags(self, ecfg, repo, digest):
+        return self.ecr.get(digest, [])
+
+    def gh(self, path):
+        base, _, q = path.partition("?")
+        parts = base.split("/")
+        if "/git/ref/tags/" in base:
+            t = parts[-1]
+            if t not in self.tags:
+                raise rn.Permanent("no tag")
+            return {"object": {"type": "commit", "sha": self.tags[t]}}
+        if "/compare/" in base:
+            a, b = parts[-1].split("...")
+            ia, ib = self.order.index(a), self.order.index(b)
+            commits = self.order[ia + 1:ib + 1] if ib > ia else []
+            status = "identical" if ia == ib else ("ahead" if ib > ia else "behind")
+            return {"status": status, "total_commits": len(commits), "commits": [{"sha": c} for c in commits]}
+        if base.endswith("/pulls") and "/commits/" in base:
+            return copy.deepcopy(self.pulls.get(parts[-2], []))
+        if "/commits/" in base:
+            for full in self.order:
+                if full.startswith(parts[-1]):
+                    return {"sha": full}
+            raise rn.Permanent("no commit")
+        if base.endswith("/files"):
+            return [{"filename": "apps/core/x.ts"}]
+        raise AssertionError(path)
+
+    def gh_graphql(self, query, strings, ints):
+        n = ints["number"]
+        body = self.bodies.get(n, "")
+        return {"repository": {"pullRequest": {"body": body, "lastEditedAt": None, "mergedAt": "2027-01-15T07:00:00Z",
+                                               "author": {"login": "alice"}, "userContentEdits": {"nodes": []}}}}
+
+    def monday(self, query, variables=None):
+        if self.monday_fail:
+            raise rn.Transient("monday down")
+        if "updates" in query:
+            b = int(variables["b"][0])
+            return {"boards": [{"updates": self.updates.get(b, []) if variables["p"] == 1 else []}]}
+        return {"items": [self.items_[i] for i in variables["i"] if i in self.items_]}
+
+    def slack(self, method, **kw):
+        if method == "conversations.open":
+            return {"ok": True, "channel": {"id": "D" + kw["users"]}}
+        if method == "chat.postMessage":
+            if self.slack_fail == "transient":
+                raise rn.Transient("net")
+            self.posts.append(kw)
+            return {"ok": True, "ts": f"{len(self.posts)}.0"}
+        if method == "chat.getPermalink":
+            return {"ok": True, "permalink": "https://slack/p" + kw["message_ts"]}
+        if method == "conversations.history":
+            return {"ok": True, "messages": [{"ts": "9.0", "metadata": p.get("metadata")} for p in self.posts]}
+        raise AssertionError(method)
+
+
+def pr(n, sha, title="Add feature", head="feat/x", body=None):
+    return {"number": n, "html_url": f"https://github.com/org/svc/pull/{n}", "title": title, "merged_at": "2027",
+            "merge_commit_sha": sha, "head": {"ref": head}, "body": body or ""}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.io = FakeIO()
+        self.cfg = config()
+
+    def run_once(self):
+        store = rn.Store(self.dir)
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, store)
+        r.main()
+        self.io.t += 600
+        return r
+
+    def state(self):
+        with open(os.path.join(self.dir, "state.json")) as f:
+            return json.load(f)
+
+    def notes_to(self, who):
+        return [p for p in self.io.posts if p["channel"] == "D" + who]
+
+    def ship(self, tag, digest, rev):
+        self.io.cluster = cluster(tag, digest, rev=rev)
+
+
+class Flow(Base):
+    def setUp(self):
+        super().setUp()
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.bodies[7] = "Does things\nmonday: https://acme.monday.com/boards/10/pulses/500\n"
+
+    def test_baseline_then_note_to_item_creator(self):
+        self.run_once()
+        self.assertEqual(self.io.posts, [])
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        notes = self.notes_to(ALICE)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("ปล่อยขึ้น QA แล้ว", notes[0]["text"])
+        self.assertIn("&lt;!here&gt;", notes[0]["text"])            # escaped fallback
+        self.assertEqual(notes[0]["unfurl_links"], "false")
+        self.assertEqual(notes[0]["metadata"]["event_type"], "july_release_note")
+        summary = self.notes_to(OWNER)
+        self.assertTrue(summary and "Sent to Alice" in summary[-1]["text"])
+
+    def test_no_double_send(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_dry_run_goes_to_owner_only_and_never_backfills(self):
+        self.cfg["dry_run"] = True
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+        self.assertIn("would send to Alice", self.notes_to(OWNER)[-1]["text"])
+        self.cfg["dry_run"] = False
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_rollback_reports_and_sends_nothing(self):
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.ship("1.0.0", "sha256:d1", "3")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+        self.assertIn("rolled back", self.notes_to(OWNER)[-1]["text"])
+
+    def test_auth_error_holds_and_reports_once(self):
+        self.run_once()
+        self.io.kube_error = "auth"
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.run_once()
+        owner = [p["text"] for p in self.notes_to(OWNER)]
+        self.assertEqual(sum("aws sso login" in t for t in owner), 1)
+        self.io.kube_error = None
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_unmapped_creator_is_skipped(self):
+        self.io.items_["500"]["creator_id"] = "99"
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual([p for p in self.io.posts if p["channel"] != "D" + OWNER], [])
+        self.assertIn("people map", self.notes_to(OWNER)[-1]["text"])
+
+    def test_monday_down_at_send_keeps_note(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        store = rn.Store(self.dir)
+        r = rn.Run(self.cfg, self.cfg["people"], self.io, store)
+        orig = r.deliver
+        r.deliver = lambda: None
+        r.main()                                      # queues the note only
+        r.deliver = orig
+        self.io.monday_fail = True
+        r2 = rn.Run(self.cfg, self.cfg["people"], self.io, rn.Store(self.dir))
+        r2.deliver()
+        self.assertEqual([n["status"] for n in r2.s["outbox"].values()], ["pending"])
+
+    def test_ambiguous_post_recovered_from_dm_history(self):
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.io.slack_fail = "transient"
+        self.run_once()
+        st = self.state()
+        self.assertEqual([n["status"] for n in st["outbox"].values()], ["claimed"])
+        self.io.slack_fail = None
+        self.io.posts.append({"channel": "DUALICE", "metadata": {"event_type": "july_release_note",
+                                                                 "event_payload": {"key": list(st["outbox"])[0]}}})
+        self.run_once()
+        st = self.state()
+        self.assertEqual([n["status"] for n in st["outbox"].values()], ["sent"])
+
+    def test_rate_limit_holds(self):
+        self.cfg["limits"]["per_recipient_hour"] = 0
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+        self.assertIn("rate limit", self.notes_to(OWNER)[-1]["text"])
+
+
+class Evidence(Base):
+    def test_update_link_by_pr_author_counts(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.updates[10] = [{"id": "u1", "item_id": "500", "creator_id": "2", "created_at": "2027-01-01",
+                                "text_body": "PR: https://github.com/org/svc/pull/7", "body": ""}]
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_update_by_someone_else_does_not_count(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.updates[10] = [{"id": "u1", "item_id": "500", "creator_id": "3", "created_at": "2027-01-01",
+                                "text_body": "https://github.com/org/svc/pull/7", "body": ""}]
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE) + self.notes_to(BOB), [])
+
+    def test_pr_number_boundary(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.updates[10] = [{"id": "u1", "item_id": "500", "creator_id": "2", "created_at": "2027-01-01",
+                                "text_body": "https://github.com/org/svc/pull/77", "body": ""}]
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_board_not_allowed(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.bodies[7] = "https://acme.monday.com/boards/99/pulses/500"
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_two_item_links_need_a_monday_line(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.bodies[7] = ("https://acme.monday.com/boards/10/pulses/500 related "
+                             "https://acme.monday.com/boards/10/pulses/501")
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_revert_pair_cancels(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.pulls[SHA["c"]] = [pr(8, SHA["c"], title='Revert "Add feature"', body="Reverts org/svc#7")]
+        self.io.bodies[7] = "monday: https://acme.monday.com/boards/10/pulses/500"
+        self.run_once()
+        self.ship("1.2.0", "sha256:d3", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+    def test_revert_of_revert_brings_original_back(self):
+        self.io.order = [SHA["a"], SHA["b"], SHA["c"], SHA["d"], SHA["e"]]
+        self.io.tags["v1.3.0"] = SHA["d"]
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.pulls[SHA["c"]] = [pr(8, SHA["c"], title='Revert "Add feature"', body="Reverts org/svc#7")]
+        self.io.pulls[SHA["d"]] = [pr(9, SHA["d"], title='Revert "Revert "Add feature""', body="Reverts org/svc#8")]
+        self.io.bodies[7] = "monday: https://acme.monday.com/boards/10/pulses/500"
+        self.run_once()
+        self.ship("1.3.0", "sha256:d4", "2")
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_promotion_pr_not_bound(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"], head="develop",
+                                      body="monday: https://acme.monday.com/boards/10/pulses/500")]
+        self.io.bodies[7] = "monday: https://acme.monday.com/boards/10/pulses/500"
+        self.run_once()
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+
+
+class Images(Base):
+    def test_latest_resolved_through_ecr(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.bodies[7] = "monday: https://acme.monday.com/boards/10/pulses/500"
+        self.io.ecr = {"sha256:d1": ["latest", SHA["a"][:7]], "sha256:d2": ["latest", SHA["b"][:7]]}
+        self.io.cluster = cluster("latest", "sha256:d1")
+        self.run_once()
+        self.io.cluster = cluster("latest", "sha256:d2", rev="1")    # same RS, new digest (Always pull)
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_mutable_volume_ref_reported(self):
+        self.io.cluster = cluster("x", volume="latest")
+        self.run_once()
+        self.assertIn("mutable tag", self.notes_to(OWNER)[-1]["text"])
+
+    def test_volume_semver_counts(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.bodies[7] = "monday: https://acme.monday.com/boards/10/pulses/500"
+        self.io.cluster = cluster("x", volume="1.0.0")
+        self.run_once()
+        self.io.cluster = cluster("x", volume="1.1.0", rev="2")
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+    def test_incomplete_rollout_waits(self):
+        self.io.pulls[SHA["b"]] = [pr(7, SHA["b"])]
+        self.io.bodies[7] = "monday: https://acme.monday.com/boards/10/pulses/500"
+        self.run_once()
+        c = cluster("1.1.0", "sha256:d2", rev="2")
+        c["deployments"]["items"][0]["status"]["availableReplicas"] = 0
+        self.io.cluster = c
+        self.run_once()
+        self.assertEqual(self.notes_to(ALICE), [])
+        self.ship("1.1.0", "sha256:d2", "2")
+        self.run_once()
+        self.assertEqual(len(self.notes_to(ALICE)), 1)
+
+
+class Message(unittest.TestCase):
+    def test_link_hosts_are_checked(self):
+        cfg = config()
+        r = rn.Run(cfg, cfg["people"], FakeIO(), rn.Store(tempfile.mkdtemp()))
+        note = {"env": "qa", "board": "10", "item": "500", "name": "x", "shown": "1.1.0", "service": "svc",
+                "prs": [{"n": 1, "url": "https://evil.example/pull/1", "title": "t"}]}
+        with self.assertRaises(rn.Permanent):
+            r.message(note, False)
+
+    def test_tags(self):
+        self.assertEqual(rn.tag_kind("1.9.6.3"), "semver")
+        self.assertEqual(rn.tag_kind("e9614a4-manual"), "sha")
+        self.assertEqual(rn.tag_kind("67ea87c-111326"), "sha")
+        self.assertIsNone(rn.tag_kind("latest"))
+        self.assertEqual(rn.parse_image("123.dkr.ecr.r.amazonaws.com/mac-core:9640477@sha256:ee")[1:],
+                         ("mac-core", "9640477", "sha256:ee"))
+
+
+if __name__ == "__main__":
+    unittest.main()
