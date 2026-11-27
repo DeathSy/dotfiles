@@ -253,6 +253,31 @@ class IdentityTests(Base):
         self.assertEqual(term["argv"][0], CLAUDE)  # absolute, never an hc template named claude
         self.assertIn(f"--label july-launch={t['launch']}", term["argv"][-1])
 
+    def test_a2_start_records_the_task_in_the_ledger(self):
+        rc, body, _ = self.run_cli("start", "pcs", "--monday", "https://acme.monday.com/boards/10/pulses/500",
+                                   "--", "read the README", slack={"actor": OWNER})
+        self.assertEqual(rc, 0, body)
+        t = list(self.tasks().values())[0]
+        with open(os.path.join(self.state_dir, "ledger.jsonl")) as f:
+            rows = [json.loads(x) for x in f]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], t["id"])
+        self.assertEqual(rows[0]["requester"], OWNER)
+        self.assertEqual((rows[0]["channel"], rows[0]["thread_ts"]), (t["channel"], t["thread_ts"]))
+        self.assertEqual(rows[0]["monday"], "https://acme.monday.com/boards/10/pulses/500")
+        self.assertNotIn("task", rows[0])  # no task text in the ledger
+        self.assertEqual(os.stat(os.path.join(self.state_dir, "ledger.jsonl")).st_mode & 0o777, 0o600)
+        brief = self.terminal(body["terminal"])["argv"][-1]
+        self.assertIn(f"`july/{t['id']}-<short-slug>`", brief)
+        self.assertIn(f"`july-task: {t['id']}`", brief)
+        self.assertIn("`monday: https://acme.monday.com/boards/10/pulses/500`", brief)
+
+    def test_a2_start_rejects_a_bad_monday_url(self):
+        rc, body, _ = self.run_cli("start", "pcs", "--monday", "https://evil.example/pulses/1", "--", "x",
+                                   slack={"actor": OWNER})
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state_dir, "ledger.jsonl")))
+
     def test_a3_installed_script_takes_no_overrides(self):
         env = {"PATH": "/usr/bin:/bin", "HOME": self.d, "JULY_TASK_TEST": "1", "JULY_TASK_STATE_DIR": "/x",
                "JULY_TASK_SLACK_LOG": "/x", "JULY_TASK_HC": "/x"}

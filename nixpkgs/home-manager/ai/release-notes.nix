@@ -25,6 +25,8 @@ let
     limits = { per_hour = cfg.perHour; per_recipient_hour = cfg.perRecipientHour; };
     people = cfg.people;
     projects = cfg.projects;
+    # July's task ledger (july_task.py): who asked July for a task, and in which thread.
+    july_task_ledger = "${home}/.local/state/july-tasks/ledger.jsonl";
   });
   code = pkgs.runCommand "release-notes" { } ''
     mkdir -p $out
