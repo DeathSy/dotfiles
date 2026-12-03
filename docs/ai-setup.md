@@ -1149,7 +1149,7 @@ default plugins.
   `agent-browser --cdp` through an agent session on `http://localhost:18080`,
   for the owner and colleagues alike,
   only on the account the request names. Anything hard to undo needs the
-  owner's go (recognised by his Slack member id), it never messages anyone
+  owner's go (verified by `HERMES_SESSION_ACTOR_ID`), it never messages anyone
   through those accounts, and only the owner steps in, through a live-screen
   link July DMs him. It is only instructions: July's terminal can already
   reach the rpa API, which has no login. Paste it into the app's App Manifest, reinstall, then store the
