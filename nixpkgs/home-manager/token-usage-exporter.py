@@ -430,11 +430,14 @@ def scan_cliproxy(state, url, keychain_service, keychain_account):
         try:
             batch = fetch_cliproxy_queue(url, mgmt_key, CLIPROXY_BATCH)
         except Exception as exc:
-            print(f"token-usage-exporter: cliproxy queue failed ({getattr(exc, 'code', None) or type(exc).__name__})", file=sys.stderr)
+            code = getattr(exc, "code", None)
+            print(f"token-usage-exporter: cliproxy queue failed ({f'HTTP {code}' if code else type(exc).__name__})", file=sys.stderr)
             return 0
         if not isinstance(batch, list):
             print("token-usage-exporter: cliproxy queue returned unexpected structure", file=sys.stderr)
             return 0
+        if any(isinstance(r, dict) and (r.get("token_breakdown") or {}).get("schema_version") != 2 for r in batch):
+            print("token-usage-exporter: cliproxy records without token_breakdown schema 2; their tokens are not counted", file=sys.stderr)
         for rec in batch:
             accumulate_proxy_record(rec, proxy_totals, proxy_requests)
         if len(batch) < CLIPROXY_BATCH:
