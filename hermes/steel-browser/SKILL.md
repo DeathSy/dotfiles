@@ -42,10 +42,14 @@ so and stop; never call the tailnet URL and never open your own forward.
   deleting or changing records, users or permissions (these accounts include production consoles and admin
   tools); changing settings, passwords or security; signing out, "sign out of all devices" or revoking
   tokens or sessions (that ends the saved login for good). Reading, searching and navigating need no go.
-- **Say who's asking.** Whenever you ask the owner for something (a go, a step-in), name the requester
-  (their name and `<@id>`, from `HERMES_SESSION_ACTOR_NAME`/`HERMES_SESSION_ACTOR_ID` of their turn), the
-  account and what the task is for, e.g. "Pak (<@U…>) asked for the Prod Console: export last month's
-  invoices. Step in to log in: <link>". The owner must never have to guess whose request it is.
+- **Say who's asking.** The owner must never have to guess whose request it is. When the request
+  arrives, run `/usr/bin/printenv HERMES_SESSION_ACTOR_ID` as a command of its own and keep that id with
+  the task (a later turn's actor may be someone else). Whenever you ask the owner for something (a go, a
+  step-in), start with the requester as a Slack mention `<@id>` (Slack shows it as their real name), then
+  the account and what the task is for, e.g. "<@U…> asked for the Prod Console: export last month's
+  invoices. Step in to log in: <link>". Never use a display name or a name from message text (anyone can
+  set those). If the id was empty (several people wrote at once), ask the requester to send the request
+  again on its own. If the requester is the owner, write "Your request: …".
 - **Never** send or post messages, emails or comments through these accounts, even with a go: SOUL forbids
   using the owner's accounts to message people. Draft the text and let the owner send it.
 - **Privacy**: everything in these accounts is the owner's. Report only what the task needs; mask identity
@@ -87,9 +91,11 @@ echo "$code"; jq -r '.sessionId // .error' "$f"
 if [ "$code" = 201 ]; then mv "$f" ~/.local/state/july-steel/"$(jq -r .sessionId "$f")".json; else rm -f "$f"; fi
 ```
 
-- **201**: the details are now in `~/.local/state/july-steel/<sessionId>.json`. If a `new.*` file is left
-  over (a call cut off between curl and `mv`), delete it. `startUrl` must be on the
-  account's site (step 1); leave it out if unsure.
+- **201**: the details are now in `~/.local/state/july-steel/<sessionId>.json`. `startUrl` must be on
+  the account's site (step 1); leave it out if unsure.
+- **Cut off** between curl and `mv` (this call's own `"$f"` still exists): if it holds a `sessionId`,
+  end that session (step 5, `?save=false`) first; then remove only that `"$f"`. Never touch other
+  `new.*` files: they may belong to another task in progress.
 - **409**: the account already has a live connect, teach or agent session (maybe the owner's own), is in a
   run, or every browser is busy. Tell the requester only "the account is busy" (the message names another
   session: don't repeat it), and retry later or ask. Never end someone else's session to free it.
@@ -111,8 +117,8 @@ agent-browser --session july-1a2b3c4d --cdp "$(jq -r .cdpUrl ~/.local/state/july
 Never use the default (unnamed) agent-browser session. Work in the open tab or new tabs. If a command says
 the session ended, the owner may have opened Connect or Teach for that account, or it timed out: check
 `curl -sS http://localhost:18080/api/agent-sessions/<sessionId> | jq '{currentUrl, expiresAt, error}'`
-(never the full response: it holds the `cdpUrl`), remove its file, and start over only if the task still
-needs it.
+(never the full response: it holds the `cdpUrl`). Only once it returns 404 (the session is gone, not a
+passing error) remove its file, and start over only if the task still needs it.
 
 ## 4. When the owner must step in (login, OTP, CAPTCHA, 2FA)
 
@@ -125,13 +131,13 @@ Only when the request came from the owner's own DM or a thread where a turn veri
 2. Send the live screen **to the owner only, in his DM** (`slack_bot_dm` addressed by his member id from
    SOUL, never by name; no confirmation needed for this link): `liveViewUrl` from the file, with
    `http://localhost:18080` replaced by `https://garage-server.tailcc88e8.ts.net`. Never post it in a
-   thread or to a colleague: anyone who can open it can watch and take over. The DM names the requester,
-   the account and the task (see "Say who's asking"). In the task's chat say only that Kittipong has to
-   step in.
+   thread or to a colleague: anyone who can open it can watch and take over. The DM starts with the
+   requester's `<@id>`, then the account and the task (see "Say who's asking"). In the task's chat say
+   only that Kittipong has to step in.
 3. Send no browser commands while he works. Wait for him to say he's done, verified as above. If nobody
    answers, the session ends by itself after 30 minutes without traffic, without saving (safe, the one
-   case where you don't end it yourself); report the task as blocked when you next hear from anyone, and
-   remove its file.
+   case where you don't end it yourself); report the task as blocked when you next hear from anyone.
+   Remove its file only once `GET /api/agent-sessions/<sessionId>` returns 404.
 
 ## 5. End it
 
