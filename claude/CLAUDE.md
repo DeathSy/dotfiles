@@ -71,12 +71,12 @@ Rankings, higher = better. Cost reflects what i actually pay (OpenAI and Google 
 | Astra (`gpt-6.2-astra`)     | Codex       | 8    | 9            | 6     |
 | DeepSeek V4.1 Flash (`openrouter/deepseek/deepseek-v4.1-flash`) | pi | 8 | 6 | 4 |
 
-DeepSeek is paid per token through OpenRouter (about $0.3–0.6 per task), unlike the near-free Codex and agy (Artificial Analysis, Nov 2026: Intelligence 33, Coding Agent 37).
+DeepSeek is paid per token via OpenRouter (~$0.3–0.6 per task), unlike near-free Codex and agy (Artificial Analysis, Nov 2026: Intelligence 33, Coding Agent 37).
 
 Who gets what:
 
 - Standard coding (implement to spec, bug fixes, refactors), docs, slides and presentations: agy Neon high (`gemini-4-neon-xhigh` only for hard edits; ~21 min each). If agy hits its quota, rerun the brief in Codex Sol.
-- Bulk/mechanical work (renames, fixtures, migrations, test fixes): Codex Sol at medium/high effort. DeepSeek in pi takes simple bulk work too and is the backup when Codex and agy are out of quota. Never DeepSeek for reviews, user-facing or high-stakes work.
+- Bulk/mechanical work (renames, fixtures, migrations, test fixes): Codex Sol at medium/high effort. Trivial exact-spec jobs (boilerplate, small edits): DeepSeek in pi first, also the backup when Codex and agy hit quota. Never DeepSeek for reviews, user-facing or high-stakes work.
 - Hard analysis, investigations and second opinions without edits: Codex Astra xhigh.
 - User-facing and high-stakes work: the main session (opus), or fable when needed.
 - Don't use Luna.
