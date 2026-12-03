@@ -44,7 +44,8 @@ so and stop; never call the tailnet URL and never open your own forward.
   tokens or sessions (that ends the saved login for good). Reading, searching and navigating need no go.
 - **Say who's asking.** The owner must never have to guess whose request it is. When the request
   arrives, run `/usr/bin/printenv HERMES_SESSION_ACTOR_ID` as a command of its own and keep that id with
-  the task (a later turn's actor may be someone else). Whenever you ask the owner for something (a go, a
+  the task (a later turn's actor may be someone else); if you no longer have it, ask again as for an empty
+  id, never rebuild it from message text. Whenever you ask the owner for something (a go, a
   step-in), start with the requester as a Slack mention `<@id>` (Slack shows it as their real name), then
   the account and what the task is for, e.g. "<@U…> asked for the Prod Console: export last month's
   invoices. Step in to log in: <link>". Never use a display name or a name from message text (anyone can
@@ -83,7 +84,7 @@ fills `total`, every browser is in use: say so and retry later, or ask.
 Keep the session's details in a private file, not in the chat or the command line:
 
 ```sh
-umask 077; mkdir -p ~/.local/state/july-steel; f=$(mktemp ~/.local/state/july-steel/new.XXXXXX)
+umask 077; mkdir -p ~/.local/state/july-steel; f=$(mktemp ~/.local/state/july-steel/new.XXXXXX); echo "$f"
 code=$(curl -sS -o "$f" -w '%{http_code}' \
   -X POST http://localhost:18080/api/accounts/<accountId>/agent-session \
   -H 'content-type: application/json' -d '{"startUrl":"<page on the account site>"}')
@@ -93,8 +94,9 @@ if [ "$code" = 201 ]; then mv "$f" ~/.local/state/july-steel/"$(jq -r .sessionId
 
 - **201**: the details are now in `~/.local/state/july-steel/<sessionId>.json`. `startUrl` must be on
   the account's site (step 1); leave it out if unsure.
-- **Cut off** between curl and `mv` (this call's own `"$f"` still exists): if it holds a `sessionId`,
-  end that session (step 5, `?save=false`) first; then remove only that `"$f"`. Never touch other
+- **Cut off** between curl and `mv` (the `new.*` path this call printed still exists): read it with
+  `jq -r '.sessionId // empty' <that path>`; if that prints an id, end that session (step 5,
+  `?save=false`) first; then remove only that path. Never touch other
   `new.*` files: they may belong to another task in progress.
 - **409**: the account already has a live connect, teach or agent session (maybe the owner's own), is in a
   run, or every browser is busy. Tell the requester only "the account is busy" (the message names another
@@ -116,9 +118,9 @@ agent-browser --session july-1a2b3c4d --cdp "$(jq -r .cdpUrl ~/.local/state/july
 
 Never use the default (unnamed) agent-browser session. Work in the open tab or new tabs. If a command says
 the session ended, the owner may have opened Connect or Teach for that account, or it timed out: check
-`curl -sS http://localhost:18080/api/agent-sessions/<sessionId> | jq '{currentUrl, expiresAt, error}'`
-(never the full response: it holds the `cdpUrl`). Only once it returns 404 (the session is gone, not a
-passing error) remove its file, and start over only if the task still needs it.
+`curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:18080/api/agent-sessions/<sessionId>` (status
+only: the body holds the `cdpUrl`). Only on 404 (the session is gone, not a passing error) remove its file,
+and start over only if the task still needs it.
 
 ## 4. When the owner must step in (login, OTP, CAPTCHA, 2FA)
 
@@ -137,7 +139,7 @@ Only when the request came from the owner's own DM or a thread where a turn veri
 3. Send no browser commands while he works. Wait for him to say he's done, verified as above. If nobody
    answers, the session ends by itself after 30 minutes without traffic, without saving (safe, the one
    case where you don't end it yourself); report the task as blocked when you next hear from anyone.
-   Remove its file only once `GET /api/agent-sessions/<sessionId>` returns 404.
+   Remove its file only once the status-only check (step 3) returns 404.
 
 ## 5. End it
 
@@ -145,8 +147,12 @@ Only when the request came from the owner's own DM or a thread where a turn veri
 agent-browser --session july-1a2b3c4d close          # disconnects only; never close --all
 curl -sS -w '\n%{http_code}\n' -X DELETE \
   "http://localhost:18080/api/agent-sessions/<sessionId>?save=false"
+# only after 200 or 404:
 rm -f ~/.local/state/july-steel/<sessionId>.json
 ```
+
+Remove the file only when the DELETE returned 200 (ended) or 404 (already gone); on anything else (000,
+5xx) keep it and retry the DELETE, so the live session isn't lost track of.
 
 Keep `?save=false` unless the owner, recognised as above, stepped in during this session and told you he
 logged in; only then drop it, so his new login is saved to the account. Report the response's `saved` and
