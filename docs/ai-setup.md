@@ -1143,7 +1143,16 @@ default plugins.
   folders (`dotfiles.ai.hermes.extraSkillDirs`: the workspace's
   `.claude/skills` and a short map of it from the private overlay) and
   Claude Code's `graphify` skill (linked, not copied) are listed in each
-  chat's skill index and load on demand; nothing is copied or indexed. Paste it into the app's App Manifest, reinstall, then store the
+  chat's skill index and load on demand; nothing is copied or indexed. So is
+  `hermes/steel-browser` (the `steel-browser` skill, an exception in July's
+  SOUL.md): July drives the rpa app's logged-in Steel browsers with
+  `agent-browser --cdp` through an agent session on `http://localhost:18080`,
+  for the owner and colleagues alike,
+  only on the account the request names. Anything hard to undo needs the
+  owner's go (verified by `HERMES_SESSION_ACTOR_ID`), it never messages anyone
+  through those accounts, and only the owner steps in, through a live-screen
+  link July DMs him. It is only instructions: July's terminal can already
+  reach the rpa API, which has no login. Paste it into the app's App Manifest, reinstall, then store the
   tokens and the owner's member id in `pass` (table above) before rebuilding.
 - **Dead-man check:** the `com.ksotis.inbox-monitor-deadman` LaunchAgent
   (`hermes/inbox-monitor/deadman.py`, every minute) DMs the owner once when
