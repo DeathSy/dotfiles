@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Count AI token usage from local session logs and Hermes' usage table into a node_exporter textfile.
+"""Count AI token usage from local session logs, Hermes' usage table, and CLIProxyAPI into a node_exporter textfile.
 
-Usage: token-usage-exporter <state.json> <output.prom>
+Usage: token-usage-exporter [--cliproxy-url URL --keychain-service S --keychain-account A] <state.json> <output.prom>
 
 Reads incrementally from
   ~/.claude/projects/**/*.jsonl  (Claude Code: appended bytes, message.usage per reply, deduped by message.id)
@@ -11,6 +11,13 @@ and re-reads Hermes' session_model_usage table each run (read-only, per-row coun
   ~/.hermes/state.db and ~/.hermes/profiles/*/state.db
 keeping monotonic totals in the state file, written as
   ai_tokens_total{client="claude-code|codex|agy|hermes",model,type="input|output|cache_read|cache_write"}  (counter)
+When --cliproxy-url, --keychain-service, and --keychain-account are given, also drains
+CLIProxyAPI's /v0/management/usage-queue (popping batches of 500, up to 20 calls per run,
+authenticated with the management key from the login Keychain) into state["proxy_totals"]
+and state["proxy_requests"], written as
+  ai_proxy_tokens_total{provider,account,model,type="input|output|cache_read|cache_write"}  (counter)
+  ai_proxy_requests_total{provider,account,model,result="ok|failed"}  (counter)
+  ai_proxy_up  (gauge: 1 on drain success, 0 on failure)
 On the first run every log file starts at its end; later, a file born since the last scan is read
 from the start (skipping Claude records older than the file: resumed/forked sessions copy earlier
 messages), while an older file seen for the first time (e.g. after the 30-day prune) starts at its
@@ -18,12 +25,17 @@ end. Each Hermes database baselines its current rows on first sight (adding noth
 history or a newly created profile does not spike.
 """
 
+import argparse
 import hashlib
 import json
+import math
 import os
 import sqlite3
+import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -33,6 +45,19 @@ AGY_CONVERSATIONS = HOME / ".gemini/antigravity-cli/conversations"
 HERMES_DIR = HOME / ".hermes"
 HERMES_KINDS = ("input", "output", "cache_read", "cache_write")
 RECENT_IDS = 20  # Claude writes one line per content block with the same message id, consecutively
+CLIPROXY_BATCH = 500
+CLIPROXY_MAX_CALLS = 20
+CLIPROXY_TIMEOUT = 10.0
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, None)
+
+
+HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 def record_time(rec):
@@ -327,17 +352,160 @@ def scan(state):
     state["last_scan"] = time.time()
 
 
+def is_pos_num(val):
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return val > 0
+    return isinstance(val, float) and math.isfinite(val) and val > 0
+
+
+def token_int(val):
+    return int(val) if is_pos_num(val) else 0
+
+
+def read_keychain_secret(service, account):
+    try:
+        res = subprocess.run(
+            ["/usr/bin/security", "find-generic-password", "-w", "-s", service, "-a", account],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception as exc:
+        print(f"token-usage-exporter: cliproxy keychain lookup failed ({type(exc).__name__})", file=sys.stderr)
+        return None
+    if res.returncode != 0:
+        print("token-usage-exporter: cliproxy management key missing", file=sys.stderr)
+        return None
+    secret = res.stdout.rstrip("\r\n")
+    if not secret or not secret.isascii() or not secret.isprintable():
+        print("token-usage-exporter: cliproxy management key invalid", file=sys.stderr)
+        return None
+    return secret
+
+
+def fetch_cliproxy_queue(url, mgmt_key, count=CLIPROXY_BATCH):
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/v0/management/usage-queue?count={count}",
+        headers={"Authorization": f"Bearer {mgmt_key}", "Accept": "application/json"},
+        method="GET",
+    )
+    with HTTP_OPENER.open(req, timeout=CLIPROXY_TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def proxy_account_label(rec):
+    source = rec.get("source")
+    if isinstance(source, str) and "@" in source:
+        local = source.split("@", 1)[0].strip()
+        if local:
+            return local
+    auth_index = str(rec.get("auth_index") or "").strip()
+    return auth_index[:8] if auth_index else "unknown"
+
+
+def accumulate_proxy_record(rec, proxy_totals, proxy_requests):
+    if not isinstance(rec, dict):
+        return
+    provider = str(rec.get("provider") or "unknown").strip().replace("|", "/") or "unknown"
+    account = proxy_account_label(rec).replace("|", "/") or "unknown"
+    model = str(rec.get("model") or "unknown").strip().replace("|", "/") or "unknown"
+    result = "failed" if rec.get("failed") else "ok"
+    rk = f"{provider}|{account}|{model}|{result}"
+    proxy_requests[rk] = token_int(proxy_requests.get(rk)) + 1
+
+    tokens = rec.get("tokens")
+    if not isinstance(tokens, dict):
+        return
+    raw_in = token_int(tokens.get("input_tokens"))
+    out = token_int(tokens.get("output_tokens"))
+    cache_read = token_int(tokens.get("cache_read_tokens")) or token_int(tokens.get("cached_tokens"))
+    cache_write = token_int(tokens.get("cache_creation_tokens"))
+    inp = max(0, raw_in - cache_read) if provider.lower().startswith(("codex", "openai")) else raw_in
+    for kind, n in (("input", inp), ("output", out), ("cache_read", cache_read), ("cache_write", cache_write)):
+        if n > 0:
+            tk = f"{provider}|{account}|{model}|{kind}"
+            proxy_totals[tk] = token_int(proxy_totals.get(tk)) + n
+
+
+def scan_cliproxy(state, url, keychain_service, keychain_account):
+    if not url or not keychain_service or not keychain_account:
+        print("token-usage-exporter: cliproxy flags incomplete", file=sys.stderr)
+        return 0
+    mgmt_key = read_keychain_secret(keychain_service, keychain_account)
+    if mgmt_key is None:
+        return 0
+    proxy_totals = state.get("proxy_totals")
+    if not isinstance(proxy_totals, dict):
+        proxy_totals = state["proxy_totals"] = {}
+    proxy_requests = state.get("proxy_requests")
+    if not isinstance(proxy_requests, dict):
+        proxy_requests = state["proxy_requests"] = {}
+    for _ in range(CLIPROXY_MAX_CALLS):
+        try:
+            batch = fetch_cliproxy_queue(url, mgmt_key, CLIPROXY_BATCH)
+        except urllib.error.HTTPError as exc:
+            print(f"token-usage-exporter: cliproxy queue failed (HTTP {exc.code})", file=sys.stderr)
+            return 0
+        except Exception as exc:
+            print(f"token-usage-exporter: cliproxy queue failed ({type(exc).__name__})", file=sys.stderr)
+            return 0
+        if not isinstance(batch, list):
+            print("token-usage-exporter: cliproxy queue returned unexpected structure", file=sys.stderr)
+            return 0
+        for rec in batch:
+            accumulate_proxy_record(rec, proxy_totals, proxy_requests)
+        if len(batch) < CLIPROXY_BATCH:
+            break
+    return 1
+
+
 def esc(v):
     return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
 
 
-def render(totals):
+def render(totals, proxy_totals=None, proxy_requests=None, proxy_up=None):
     lines = ["# HELP ai_tokens_total Tokens used, counted from local Claude Code, Codex and agy session logs and Hermes' usage table.",
              "# TYPE ai_tokens_total counter"]
     for k, n in sorted(totals.items()):
         provider, rest = k.split("|", 1)
         model, kind = rest.rsplit("|", 1)
         lines.append(f'ai_tokens_total{{client="{esc(provider)}",model="{esc(model)}",type="{esc(kind)}"}} {int(n)}')
+
+    if isinstance(proxy_totals, dict):
+        proxy_tok_lines = []
+        for k, n in sorted(proxy_totals.items()):
+            if not is_pos_num(n) or k.count("|") < 3:
+                continue
+            provider, account, rest = k.split("|", 2)
+            model, kind = rest.rsplit("|", 1)
+            proxy_tok_lines.append(
+                f'ai_proxy_tokens_total{{provider="{esc(provider)}",account="{esc(account)}",model="{esc(model)}",type="{esc(kind)}"}} {int(n)}'
+            )
+        if proxy_tok_lines:
+            lines.append("# HELP ai_proxy_tokens_total Tokens used per CLIProxyAPI account, drained from its usage queue.")
+            lines.append("# TYPE ai_proxy_tokens_total counter")
+            lines.extend(proxy_tok_lines)
+
+    if isinstance(proxy_requests, dict):
+        proxy_req_lines = []
+        for k, n in sorted(proxy_requests.items()):
+            if not is_pos_num(n) or k.count("|") < 3:
+                continue
+            provider, account, rest = k.split("|", 2)
+            model, result = rest.rsplit("|", 1)
+            proxy_req_lines.append(
+                f'ai_proxy_requests_total{{provider="{esc(provider)}",account="{esc(account)}",model="{esc(model)}",result="{esc(result)}"}} {int(n)}'
+            )
+        if proxy_req_lines:
+            lines.append("# HELP ai_proxy_requests_total Upstream requests per CLIProxyAPI account, drained from its usage queue.")
+            lines.append("# TYPE ai_proxy_requests_total counter")
+            lines.extend(proxy_req_lines)
+
+    if proxy_up is not None:
+        lines.append("# HELP ai_proxy_up Whether the last CLIProxyAPI usage-queue drain succeeded (1) or failed (0).")
+        lines.append("# TYPE ai_proxy_up gauge")
+        lines.append(f"ai_proxy_up {1 if proxy_up else 0}")
+
     return "\n".join(lines) + "\n"
 
 
@@ -348,10 +516,25 @@ def write_atomic(path, text):
     os.replace(tmp, path)
 
 
-def main():
-    state_path, output = Path(sys.argv[1]), sys.argv[2]
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Count AI token usage from local logs, Hermes, and optionally CLIProxyAPI."
+    )
+    parser.add_argument("state_path", type=Path)
+    parser.add_argument("output")
+    parser.add_argument("--cliproxy-url")
+    parser.add_argument("--keychain-service")
+    parser.add_argument("--keychain-account")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    state_path, output = args.state_path, args.output
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            state = {}
     except (OSError, ValueError):
         state = {}
     try:
@@ -359,9 +542,16 @@ def main():
     except Exception as exc:
         print(f"token-usage-exporter: scan failed ({type(exc).__name__})", file=sys.stderr)
         return 1
+    proxy_up = None
+    if args.cliproxy_url or args.keychain_service or args.keychain_account:
+        try:
+            proxy_up = scan_cliproxy(state, args.cliproxy_url, args.keychain_service, args.keychain_account)
+        except Exception as exc:
+            print(f"token-usage-exporter: cliproxy scan failed ({type(exc).__name__})", file=sys.stderr)
+            proxy_up = 0
     state_path.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(state_path, json.dumps(state))
-    write_atomic(output, render(state.get("totals", {})))
+    write_atomic(output, render(state.get("totals", {}), state.get("proxy_totals"), state.get("proxy_requests"), proxy_up))
     return 0
 
 

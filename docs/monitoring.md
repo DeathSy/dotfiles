@@ -91,7 +91,40 @@ database records its current rows as a baseline on first sight and adds nothing
 (no backfill, and newly created profiles do not spike).
 If the state file is lost, counting restarts (a counter reset, which
 `increase()` handles). History before 2026-11-24 was loaded once into
-Prometheus as `instance="backfill"` series. Log: `~/Library/Logs/token-usage-exporter.log`.
+Prometheus as `instance="backfill"` series.
+
+When invoked with `--cliproxy-url`, `--keychain-service`, and `--keychain-account`
+(configured by `token-usage-exporter.nix` using `config.dotfiles.ai.gateway.url`
+and the `ai-usage-exporter` / `cliproxy-management-secret` Keychain item synced by
+`ai-usage-exporter.nix`), the same agent also drains CLIProxyAPI's in-memory
+per-request usage queue (`GET /v0/management/usage-queue?count=500`, up to 20
+calls per run, 10 s timeout, no proxy/redirects) and appends per-account metrics
+to `ai_tokens.prom`:
+
+- `ai_proxy_tokens_total{provider,account,model,type="input|output|cache_read|cache_write"}`
+  (`counter`; `account` is the email local part before `@` from `source`, or the
+  first 8 chars of `auth_index`, else `unknown`; for OpenAI/Codex providers,
+  cached reads are subtracted from `input_tokens`; reasoning tokens are already
+  part of `output_tokens` and not added again).
+- `ai_proxy_requests_total{provider,account,model,result="ok|failed"}` (`counter`).
+- `ai_proxy_up` (`gauge`: `1` if the last drain succeeded, `0` if the key was
+  missing or a call failed).
+
+Queue caveats:
+- **Destructive reads:** `usage-queue` pops records on read, so nothing else may
+  read that endpoint.
+- **Retention:** `cliproxyapi/config.yaml` sets
+  `redis-usage-queue-retention-seconds: 600` so a few missed 60 s runs lose
+  nothing. Activation does not rewrite an existing
+  `/opt/homebrew/etc/cliproxyapi.conf`, so apply that `60` → `600` change there
+  by hand once (CLIProxyAPI hot-reloads it).
+- **Restarts & history:** a CLIProxyAPI restart loses any records still queued in
+  memory, and per-account history starts when this ships (no backfill).
+- **Do not sum with `ai_tokens_total`:** traffic routed through CLIProxyAPI is
+  also counted in `ai_tokens_total{client="claude-code"}` (from local Claude Code
+  logs), so never add `ai_proxy_tokens_total` and `ai_tokens_total` together.
+
+Log: `~/Library/Logs/token-usage-exporter.log`.
 
 ## Scraping from the Podman VM
 
