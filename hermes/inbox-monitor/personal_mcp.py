@@ -399,7 +399,8 @@ TOOLS = {
                       t_slack_history),
     "slack_react": ("React to a Slack message as the owner.", S(channel=STR, ts=STR, emoji=STR), t_slack_react),
     "slack_bot_dm": ("Send a Slack DM AS JULY (the bot) to a member (id like U…, or a unique handle/name). Only after "
-                     "the requester has seen and confirmed the exact text when the recipient is someone else.",
+                     "the requester has seen and confirmed the exact text when the recipient is someone else "
+                     "(SOUL's one exception: the steel-browser live-screen link to the owner).",
                      S(user=STR, text=STR), t_slack_bot_dm),
     "slack_bot_post": ("Post AS JULY (the bot) in a channel July is in (C…/G… id or #name), optionally in a thread. "
                        "Only after the requester has confirmed the exact text.",
