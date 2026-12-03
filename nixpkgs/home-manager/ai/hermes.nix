@@ -184,11 +184,13 @@ let
     name = "inbox-monitor/SKILL.md";
     path = ../../../hermes/inbox-monitor/SKILL.md;
   }];
-  # graphify (the knowledge-graph skill Claude Code uses) for chat sessions;
-  # a link to the live skill folder, not a copy.
+  # graphify (the knowledge-graph skill Claude Code uses) for chat sessions,
+  # a link to the live skill folder, not a copy; steel-browser (the owner's
+  # saved logins in the rpa app's Steel browsers) from this repo.
   chatSkillsDir = pkgs.runCommand "hermes-chat-skills" { } ''
     mkdir -p $out
     ln -s ${home}/.claude/skills/graphify $out/graphify
+    ln -s ${../../../hermes/steel-browser} $out/steel-browser
   '';
 
   # tailscale serve: HTTPS on the tailnet (never Funnel) -> the loopback
