@@ -92,7 +92,8 @@
     "slack@claude-plugins-official": true,
     "codex@openai-codex": false,
     "typesafe@typesafe-ai": true,
-    "drawio@drawio": true
+    "drawio@drawio": true,
+    "neon-postgres@neon": true
   },
   "extraKnownMarketplaces": {
     "ui-ux-pro-max-skill": {
@@ -117,6 +118,12 @@
       "source": {
         "source": "github",
         "repo": "jgraph/drawio-mcp"
+      }
+    },
+    "neon": {
+      "source": {
+        "source": "github",
+        "repo": "neondatabase/agent-skills"
       }
     }
   },
