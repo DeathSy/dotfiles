@@ -401,9 +401,10 @@ agents back:
    re-run.
 8. On the hub, build the Headroom plugin for CLIProxyAPI:
    `cliproxyapi-headroom-build`, then `brew services restart cliproxyapi`.
-9. Authenticate the HTTP MCP servers (figma, monday, wispr-flow, ticktick, and
-   per-project ones) from `/mcp` inside Claude Code, and run `/slack` once to
-   log in to the Slack plugin. `excalidraw` needs no login: its `headersHelper`,
+9. Authenticate the HTTP MCP servers (figma, monday, wispr-flow, ticktick,
+   neon from the neon-postgres plugin, and per-project ones) from `/mcp` inside
+   Claude Code, run `/slack` once to log in to the Slack plugin, and run
+   `neon login` once for the Neon CLI. `excalidraw` needs no login: its `headersHelper`,
    `~/.local/bin/excalidraw-headers`, sends the key from `pass` at connect
    time. After changing its definition, run
    `claude mcp remove -s user excalidraw` and `ai-mcp-add` again.
