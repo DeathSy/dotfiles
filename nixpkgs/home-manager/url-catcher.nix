@@ -1,5 +1,5 @@
-# Tiny background app ("URL Catcher") set as the default http/https/HTML
-# handler on headless hosts (garage-hq) so CLI `open` calls don't launch Safari.
+# Tiny background app ("URL Catcher") that becomes the default http/https/HTML
+# handler on a host that imports it, so CLI `open` calls don't launch Safari.
 # Logs caught URLs to ~/Library/Logs/url-catcher.log, posts a notification, and
 # quits after a few idle seconds. macOS asks once at the console to confirm the
 # default-browser change.
