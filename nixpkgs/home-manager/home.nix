@@ -62,6 +62,8 @@ in
 
     # Utilities applications
     awscli2
+    ssm-session-manager-plugin # aws ssm start-session (bastion port forwards)
+    mcp-grafana # Grafana MCP server
     gh
     ares-cli # LG webOS TV CLI (ares-*)
 
