@@ -79,7 +79,7 @@ AI tooling (`nixpkgs/home-manager/ai/`, guide in `docs/ai-setup.md`):
 - `claude/` → `~/.claude/` (CLAUDE.md, onboarding.md, agents, hooks, own skills), linked to the checkout at `~/studio/personal/dotfiles` so edits land in the repo
 - `claude/hooks/`: `global-manager-intro.sh` (SessionStart: points sessions at the claude-config manager), `block-pattern-kill.py` (PreToolUse: refuses pattern kills), `herdr-agent-record.sh` (SessionStart/SessionEnd: records the conversation in each herdr terminal for `agents-resurrect`, see `docs/ai-setup.md`)
 - `claude/settings.base.json` and `codex/config.base.toml` are merged into the live `~/.claude/settings.json` / `~/.codex/config.toml` at activation (those stay real files)
-- Open Design and Auto Browser (workstation services) were retired on 2026-11-20 in favour of the `agent-browser` CLI. The local LLM tunnel (`nixpkgs/home-manager/ai/local-llm.nix`, enabled by `ai-hub.nix`) came back on 2026-12-09 for the workstation's vLLM server (Qwen4-35B-A3B; `docs/ai-setup.md`, "Local LLM")
+- Open Design and Auto Browser (workstation services) were retired on 2026-11-20 in favour of the `agent-browser` CLI. The local LLM tunnel (`nixpkgs/home-manager/ai/local-llm.nix`, enabled by `ai-hub.nix`) came back on 2026-12-09 for the LiteLLM gateway of the workstation cluster (Qwen4-35B-A3B on nodes 3–6; `docs/ai-setup.md`, "Local LLM (workstation cluster)")
 - All install and merge logic lives here; the private repo `~/studio/personal/dotfiles-private` only sets `dotfiles.ai.*` options (project paths, internal URLs) through the `private` flake input. Secrets come from `pass`. Rebuild with `rebuild`
 
 ## Development Environment

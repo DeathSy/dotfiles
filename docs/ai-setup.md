@@ -79,7 +79,7 @@ sudo darwin-rebuild switch --flake ~/studio/personal/dotfiles \
 Open Design and Auto Browser (workstation services) were retired on
 2026-11-20 in favour of `agent-browser` (the local LLM tunnel was retired
 then too and came back on 2026-12-09, see
-[Local LLM](#local-llm-workstation)); drop their leftover
+[Local LLM](#local-llm-workstation-cluster)); drop their leftover
 MCP entries with `claude mcp remove -s user auto-browser` and
 `claude mcp remove -s user open-design`.
 
@@ -340,66 +340,96 @@ it up as a new hub instead):
    while its tunnel still held 8317, run `brew services restart cliproxyapi`
    there.
 
-## Local LLM (workstation)
+## Local LLM (workstation cluster)
 
-The workstation (SSH alias `workstation`, 4× RTX 3090, no NVLink) serves
-Qwen4-35B-A3B in FP8 with vLLM, OpenAI-compatible, model name
-`qwen4-35b-a3b`, on port 18083 of all its interfaces: loopback, the office LAN
-and Tailscale (the addresses are in the private repo's notes, not here). The
-`/v1`, `/v2` and `/inference` routes, which include every generation route,
-need `Authorization: Bearer <key>` (pass `workstation/vllm-qwen4-api-key`; on
-the workstation `~/vllm-qwen4/api-key.env`, mode 600, loaded by the unit's
-`EnvironmentFile`) and answer 401 without it. `GET /health` returns 200 once
-the model is ready. Checked without a key on 2026-12-09: `/health`,
-`/version`, `/load`, `/metrics` and `/tokenize` answer anyway, and
-`/scale_elastic_ep` exists (405 to a GET; a POST was not tried; vLLM's own
-version of it rescales and drains the engine, so at worst someone without the
-key could interrupt serving). The key also
-shows in `ps` on the workstation: vLLM passes it to its Rust frontend inside
-`--args-json` (the journal masks it). The owner chose LAN plus Tailscale with
-the key and accepted those gaps on 2026-12-09, rather than an auth proxy in
-front. On the hub (`dotfiles.ai.localLlm`, enabled in
+Qwen4-35B-A3B in FP8 runs on four office workstations (nodes 3, 4, 5 and 6;
+node6 is the `workstation` alias on Tailscale, the others are reached through
+garage-server's OpenVPN with its `node3`/`node4`/`node5` aliases and the
+`id_cluster` key). Each has 4× RTX 3090 without NVLink. Set up by hand on
+2026-12-09 (not managed by this repo); the plan is
+`~/studio/.claude/plans/qwen4-cluster.md` on garage-hq. Addresses are in the
+private notes, not here (public repo).
+
+```
+client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
+                     └─▶ vllm-router, node6 loopback 18090 (cache_aware)
+                           └─▶ vLLM workers, port 18084 on nodes 3–6 (internal key)
+```
+
+- **Clients** use `http://<node6>:18083/v1` (on garage-hq
+  `http://127.0.0.1:18083/v1` through the `local-llm-tunnel` agent below, since
+  garage-hq has no route to the office LAN), model `qwen4-35b-a3b`, and their
+  own LiteLLM key (`sk-…`). The owner's key is pass
+  `workstation/qwen4-gateway-key`; pi reads it in `~/.pi/agent/models.json`
+  (provider `workstation`, not managed by this repo). Health without a key:
+  `GET /health/liveliness` (LiteLLM's `/health` needs a key and calls the
+  model). For plain answers send `"reasoning_effort": "none"`; the other
+  levels are `low`, `high` and `xhigh`, and leaving it out gives the model's
+  default. LiteLLM returns the reasoning as `reasoning_content`.
+- **Keys per person or app:** on node6, with the master key (pass
+  `workstation/qwen4-litellm-master-key`, admin only):
+  `curl -s localhost:18083/key/generate -H "Authorization: Bearer $MASTER"
+  -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b"]}'`;
+  revoke with `/key/delete` and `{"keys":["sk-…"]}`. The salt key (pass
+  `workstation/qwen4-litellm-salt-key`) encrypts stored keys: never change it.
+- **LiteLLM** (node6, `~/llm-gateway`): pinned `litellm[proxy]==1.113.0` in
+  `litellm-venv`, `config.yaml` (env references only, request timeout 1800 s,
+  `turn_off_message_logging`, `store_prompts_in_spend_logs: false`), admin UI
+  off, secrets in `gateway.env` (mode 600, loaded by the unit), database
+  PostgreSQL 16 from apt on node6 over its unix socket with peer auth (role
+  `workstation06`, db `litellm`, no password). Prisma's client is generated
+  once after install (`prisma generate --schema …/litellm/proxy/schema.prisma`).
+  systemd user unit `llm-gateway`.
+- **Router** (node6): `vllm-router==0.1.17` in `router-venv`, `router.sh`,
+  unit `llm-router` (Restart=always), workers listed in
+  `~/llm-gateway/workers.txt` (restart the unit after editing). Policy
+  `cache_aware` with `--balance-abs-threshold 4 --balance-rel-threshold 1.5`:
+  with the defaults (32 / 1.1) every request sharing a long prefix, such as
+  pi's system prompt, landed on one node. It forwards the client's
+  `Authorization` header to the workers and uses it for their render
+  endpoint, so it needs no key of its own. Metrics on
+  `127.0.0.1:29000/metrics` (`vllm_router_processed_requests_total`,
+  `prefix_routing_decisions_total`, `worker_health`).
+- **Workers** (each node, `~/vllm-qwen4`): vLLM nightly `0.35.0rc1.dev625`
+  with torch `2.14.0+cu130` in `.venv`; nodes 3–5 were built offline from
+  node6's uv cache and `uv pip freeze` lock. `serve.sh`: `0.0.0.0:18084`,
+  tensor parallel 4, `--gpu-memory-utilization 0.90`, FP8 KV cache,
+  `--max-model-len 600000` pinned on every node (the auto values differed,
+  632k–854k), MTP speculative decoding (3 tokens), prefix caching,
+  `--enable-scale-out` (the router needs its render endpoint; without it
+  cache-aware routing silently falls back to load), tool calling and
+  reasoning parsers (`qwen4`), Rust frontend, `VLLM_USE_FLASHINFER_SAMPLER=0`
+  (FlashInfer would compile its sampler with the system's CUDA 12.0 `nvcc`,
+  which fails). Internal key (pass `workstation/qwen4-internal-key`) in
+  `api-key.env` (mode 600); vLLM passes it to its Rust frontend inside
+  `--args-json`, so it shows in `ps`. systemd user unit `vllm-qwen4`
+  (KillMode=mixed, restart on failure, linger on, starts at boot); a start
+  takes 1.5–2 minutes, longer the first time while kernels compile. Triton
+  needs `python3.12-dev` on the node.
+- **No firewall** (the owner's choice, 2026-12-09): the workers' generation
+  routes need the internal key, but `/metrics`, `/tokenize`, render and
+  `/scale_elastic_ep` (which can disrupt serving) answer anyone on the office
+  LAN, and so do LiteLLM's port and node6's.
+- **Measured** 2026-12-09 through LiteLLM: about 250 tok/s for one stream,
+  1.1k tok/s total at 8 streams, 2.1k at 16 and 2.7k at 32. With one worker
+  stopped, requests kept succeeding and the worker rejoined on its own.
+- **What it replaced:** node3's Open WebUI stack (`qwen-vllm`, `litellm`,
+  `tts-facade`) and node4's `typhoon` llama.cpp server are disabled, with
+  their unit files saved in `~/qwen4-migration/` on each node. node4 moved to
+  kernel 7.0.0-44 with NVIDIA 595.112, since Ubuntu's module for its previous
+  kernel needed a driver no longer in the archive.
+- **Operating:** tell the claude-config session before stopping or starting
+  any of these units; the GPUs on all four nodes are taken while they run.
+  Rollback: node6's pre-cluster `serve.sh`, `api-key.env` and unit are kept as
+  `*.pre-cluster` (single server on 18083 with the old key, pass
+  `workstation/vllm-qwen4-api-key`); disable `llm-gateway` and `llm-router`
+  first so LiteLLM doesn't take 18083 at the next boot.
+
+On the hub (`dotfiles.ai.localLlm`, enabled in
 `nixpkgs/nix-darwin/ai-hub.nix`) the `local-llm-tunnel` launchd agent forwards
-the workstation's loopback port to the same port here (log
-`~/Library/Logs/local-llm-tunnel.log`), so agents on garage-hq, which has no
-route to the office LAN, use `http://127.0.0.1:18083/v1` with the same key.
-While the server is stopped, requests through the tunnel get a reset or an
-empty reply; while it starts, they wait until the model is ready.
-
-On the workstation, set up by hand on 2026-12-09 (not managed by this repo):
-
-- Model: `~/models/Qwen4-35B-A3B-FP8` (`Qwen/Qwen4-35B-A3B-FP8`, revision
-  `96ea0a8503ca`, 60.2 GB, SHA-256s in `SHA256SUMS` there).
-- vLLM nightly (`0.35.0rc1.dev625`, has the Qwen4 architecture) with torch
-  `2.14.0+cu130` in the venv `~/vllm-qwen4/.venv`. The workstation's `uv` is
-  too old for `--torch-backend=cu130`, so torch came from
-  `https://download.pytorch.org/whl/cu130`.
-- `~/vllm-qwen4/serve.sh`: `--host 0.0.0.0`, tensor parallel over the 4 GPUs,
-  `--gpu-memory-utilization 0.90`, `--trust-remote-code`, MTP speculative
-  decoding (3 tokens), tool calling and reasoning parsers (`qwen4`), prefix
-  caching, `--max-model-len auto` (about 370k tokens). It runs vLLM's Rust
-  frontend (`VLLM_USE_RUST_FRONTEND=1`, the process on port 18083 is
-  `vllm-rs`) with `VLLM_ENGINE_READY_TIMEOUT_S=3600` for slow first starts,
-  and sets
-  `VLLM_USE_FLASHINFER_SAMPLER=0`: FlashInfer otherwise compiles its sampler
-  with the system's CUDA 12.0 `nvcc`, which rejects `--compress-mode`, and the
-  engine fails to start. The recipe's `nvfp4` KV cache and `fp8` indexer cache
-  need newer GPUs, so they stay at the defaults.
-- Runs as the systemd user unit `vllm-qwen4`
-  (`~/.config/systemd/user/vllm-qwen4.service`, restarts on failure, at most 3
-  starts in 10 min, `KillMode=mixed` so vLLM stops its own workers (a stop
-  takes about a second); linger is on, so it starts at boot). `systemctl
-  --user start|stop|status vllm-qwen4`, logs `journalctl --user -u
-  vllm-qwen4`. A start takes about 1.5 minutes (several more on the first
-  start after an install or upgrade, while kernels compile), and while it runs
-  it holds about 21 GB on each GPU; tell the claude-config session before
-  stopping or starting it.
-- Measured 2026-12-09: 200–212 tok/s on prose and 253–285 tok/s on code for a
-  single stream, 588 tok/s total at 4 streams and 839 at 8.
-
-For plain answers without reasoning, send `"reasoning_effort": "none"`; the
-other levels are `low`, `high` and `xhigh`, and leaving it out gives the
-model's default.
+node6's loopback port 18083 to the same port here (log
+`~/Library/Logs/local-llm-tunnel.log`). While LiteLLM is down, requests
+through the tunnel get a reset or an empty reply.
 
 ## Resuming agents in herdr after a reboot
 

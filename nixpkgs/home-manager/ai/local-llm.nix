@@ -1,10 +1,10 @@
 { config, lib, ... }:
 
-# Local LLM: a vLLM server (OpenAI-compatible API, model `qwen4-35b-a3b`) on the
-# workstation, port 18083, API key in pass (workstation/vllm-qwen4-api-key);
-# it runs there as the systemd user unit `vllm-qwen4` (docs/ai-setup.md,
-# "Local LLM"). This tunnels the workstation's loopback port to the same port
-# on this Mac's loopback only. While the server is down the tunnel stays up:
+# Local LLM: the LiteLLM gateway of the workstation cluster (OpenAI-compatible
+# API, model `qwen4-35b-a3b`, per-user keys; the owner's is pass
+# workstation/qwen4-gateway-key) on the workstation (node6), port 18083
+# (docs/ai-setup.md, "Local LLM"). This tunnels the workstation's loopback port
+# to the same port on this Mac's loopback only. While the server is down the tunnel stays up:
 # ssh accepts each connection and then closes it, so clients see a reset or an
 # empty reply rather than "connection refused".
 let
