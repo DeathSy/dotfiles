@@ -77,8 +77,9 @@ sudo darwin-rebuild switch --flake ~/studio/personal/dotfiles \
 - Installs `agent-browser` and `googleworkspace-cli` (`gws`) with Homebrew.
 
 Open Design and Auto Browser (workstation services) were retired on
-2026-11-20 in favour of `agent-browser` (the local LLM tunnel was retired then
-too and came back on 2026-12-09, see [Local LLM](#local-llm-workstation)); drop their leftover
+2026-11-20 in favour of `agent-browser` (the local LLM tunnel was retired
+then too and came back on 2026-12-09, see
+[Local LLM](#local-llm-workstation)); drop their leftover
 MCP entries with `claude mcp remove -s user auto-browser` and
 `claude mcp remove -s user open-design`.
 
@@ -342,13 +343,22 @@ it up as a new hub instead):
 ## Local LLM (workstation)
 
 The workstation (SSH alias `workstation`, 4× RTX 3090, no NVLink) serves
-Qwen4-35B-A3B in FP8 with vLLM, OpenAI-compatible, on its loopback
-`127.0.0.1:18083` with no API key, model name `qwen4-35b-a3b`. On the hub
-(`dotfiles.ai.localLlm`, enabled in `nixpkgs/nix-darwin/ai-hub.nix`) the
-`local-llm-tunnel` launchd agent forwards the same port on this Mac's loopback
-(log `~/Library/Logs/local-llm-tunnel.log`), so agents there use
-`http://127.0.0.1:18083/v1`. While the server is down, requests get a reset or
-an empty reply.
+Qwen4-35B-A3B in FP8 with vLLM, OpenAI-compatible, model name
+`qwen4-35b-a3b`, on port 18083 of all its interfaces: loopback, the office LAN
+(`192.168.105.9`) and Tailscale (`100.126.217.42`). Every `/v1` request needs
+`Authorization: Bearer <key>` (pass `workstation/vllm-qwen4-api-key`; on the
+workstation `~/vllm-qwen4/api-key.env`, mode 600, loaded by the unit's
+`EnvironmentFile` so the key isn't on the command line); without it the
+answer is 401. `GET /health` needs no key and returns 200 once the model is
+ready. The user chose LAN plus Tailscale with a key on 2026-12-09; the
+workstation's firewall (ufw) is off, so the bind alone decides who can
+connect. On the hub (`dotfiles.ai.localLlm`, enabled in
+`nixpkgs/nix-darwin/ai-hub.nix`) the `local-llm-tunnel` launchd agent forwards
+the workstation's loopback port to the same port here (log
+`~/Library/Logs/local-llm-tunnel.log`), so agents on garage-hq, which has no
+route to the office LAN, use `http://127.0.0.1:18083/v1` with the same key.
+While the server is stopped, requests through the tunnel get a reset or an
+empty reply; while it starts, they wait until the model is ready.
 
 On the workstation, set up by hand on 2026-12-09 (not managed by this repo):
 
@@ -358,24 +368,32 @@ On the workstation, set up by hand on 2026-12-09 (not managed by this repo):
   `2.14.0+cu130` in the venv `~/vllm-qwen4/.venv`. The workstation's `uv` is
   too old for `--torch-backend=cu130`, so torch came from
   `https://download.pytorch.org/whl/cu130`.
-- `~/vllm-qwen4/serve.sh`: tensor parallel over the 4 GPUs, MTP speculative
+- `~/vllm-qwen4/serve.sh`: `--host 0.0.0.0`, tensor parallel over the 4 GPUs,
+  `--gpu-memory-utilization 0.90`, `--trust-remote-code`, MTP speculative
   decoding (3 tokens), tool calling and reasoning parsers (`qwen4`), prefix
-  caching, `--max-model-len auto` (about 370k tokens). It sets
+  caching, `--max-model-len auto` (about 370k tokens). It runs vLLM's Rust
+  frontend (`VLLM_USE_RUST_FRONTEND=1`, the process on port 18083 is
+  `vllm-rs`) with `VLLM_ENGINE_READY_TIMEOUT_S=3600` for slow first starts,
+  and sets
   `VLLM_USE_FLASHINFER_SAMPLER=0`: FlashInfer otherwise compiles its sampler
   with the system's CUDA 12.0 `nvcc`, which rejects `--compress-mode`, and the
   engine fails to start. The recipe's `nvfp4` KV cache and `fp8` indexer cache
   need newer GPUs, so they stay at the defaults.
 - Runs as the systemd user unit `vllm-qwen4`
   (`~/.config/systemd/user/vllm-qwen4.service`, restarts on failure, at most 3
-  starts in 10 min; linger is on, so it starts at boot). `systemctl --user
-  start|stop|status vllm-qwen4`, logs `journalctl --user -u vllm-qwen4`. A
-  start takes about 6 minutes, and while it runs it holds about 20.5 GB on
-  each GPU; tell the claude-config session before stopping or starting it.
+  starts in 10 min, `KillMode=mixed` so vLLM stops its own workers (a stop
+  takes about a second); linger is on, so it starts at boot). `systemctl
+  --user start|stop|status vllm-qwen4`, logs `journalctl --user -u
+  vllm-qwen4`. A start takes about 1.5 minutes (several more on the first
+  start after an install or upgrade, while kernels compile), and while it runs
+  it holds about 21 GB on each GPU; tell the claude-config session before
+  stopping or starting it.
 - Measured 2026-12-09: 200–212 tok/s on prose and 253–285 tok/s on code for a
   single stream, 588 tok/s total at 4 streams and 839 at 8.
 
-Plain answers: `"reasoning_effort": "none"` in the request (also `low`,
-`high`, the default, and `xhigh`).
+For plain answers without reasoning, send `"reasoning_effort": "none"`; the
+other levels are `low`, `high` and `xhigh`, and leaving it out gives the
+model's default.
 
 ## Resuming agents in herdr after a reboot
 
