@@ -366,7 +366,17 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   model). For plain answers send `"reasoning_effort": "none"`; the other
   levels are `low`, `high` and `xhigh`, and leaving it out gives the model's
   default. LiteLLM returns the reasoning as `reasoning_content`.
-- **Keys per person or app:** from garage-hq through the tunnel, with the
+- **Admin console:** `http://<node6>:18083/ui` (on garage-hq
+  `http://127.0.0.1:18083/ui`), user `admin`, password in pass
+  `workstation/qwen4-litellm-ui-password` (turned on 2026-12-09 at the owner's
+  request): keys, their limits and spend, teams. The master key also logs in
+  there, so it stays out of every client config. Usage per key (requests,
+  prompt and completion tokens) is in the console's Usage and Keys pages and
+  in the `LiteLLM_SpendLogs` table; prompts and responses aren't stored. Spend
+  shows 0 because the model has no price set (a notional
+  `input_cost_per_token`/`output_cost_per_token` in `model_info` would enable
+  budgets).
+- **Keys per person or app** without the console: from garage-hq through the tunnel, with the
   master key (pass `workstation/qwen4-litellm-master-key`, admin only) in a
   header file so it isn't on a command line:
   `printf 'Authorization: Bearer %s\n' "$(pass show workstation/qwen4-litellm-master-key)" > $H`
@@ -380,7 +390,8 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
 - **LiteLLM** (node6, `~/llm-gateway`): pinned `litellm[proxy]==1.113.0` in
   `litellm-venv`, `config.yaml` (env references only, request timeout 1800 s,
   `turn_off_message_logging`, `store_prompts_in_spend_logs: false`), admin UI
-  off, secrets in `gateway.env` (mode 600, loaded by the unit), database
+  on (`UI_USERNAME`/`UI_PASSWORD`), secrets in `gateway.env` (mode 600,
+  loaded by the unit), database
   PostgreSQL 16 from apt on node6 over its unix socket with peer auth (role
   `workstation06`, db `litellm`, no password). Prisma's client is generated
   once after install (`prisma generate --schema …/litellm/proxy/schema.prisma`).
@@ -426,7 +437,8 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   key, but `/health`, `/version`, `/load`, `/metrics`, `/tokenize` and
   `/scale_elastic_ep` (which can disrupt serving) answer anyone on the office
   LAN. LiteLLM on node6 is reachable from the LAN and Tailscale and needs a
-  key for everything except `/health/liveliness`; its admin UI is off.
+  key for everything except `/health/liveliness`; its admin console at `/ui`
+  needs the console login (or the master key).
 - **Measured** 2026-12-09 through LiteLLM: about 250 tok/s for one stream,
   1.1k tok/s total at 8 streams, 2.1k at 16 and 2.7k at 32. With one worker
   stopped, requests kept succeeding and the worker rejoined on its own.
