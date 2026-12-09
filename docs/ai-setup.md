@@ -614,7 +614,9 @@ default plugins.
   `mcp-inbox` only, its response and failure notices kept local) and the
   daily prune job, removes the retired `inbox-digest` job, and checks them;
   rerun it any time to correct them. Reminders are the monitor's only output
-  (no Slack summary). `hermes cron resume inbox-monitor` starts it. The
+  (no Slack summary). `hermes cron resume inbox-monitor` starts it. It has
+  been paused since 2026-12-09 (the owner's choice); the dead-man stays quiet
+  for a paused job, and its Slack safeguard keeps running. The
   monitor skips messages from `config.json` `exclude_users` (July's own bot
   user, so its channel replies never become reminders) and
   `exclude_channels` (July's DM with the owner).
@@ -752,6 +754,9 @@ default plugins.
   it still writes no code itself. Code: `hermes/inbox-monitor/july_task.py`,
   installed as the `july-task` command, plus the launchd monitor
   `com.ksotis.july-tasks` (every minute, log `~/Library/Logs/july-tasks.log`).
+  The monitor has been off since 2026-12-09 (`garage-hq.nix` forces the agent
+  off): `july-task` still starts sessions, but their replies and dialogs no
+  longer reach Slack and finished task terminals stay until closed by hand.
   State: `~/.local/state/july-tasks/tasks.json` (0600, locked). If it ever
   stops parsing, repair it in place, or stop the tasks first. Moving it away
   while sessions run makes the monitor remove their terminals as orphans.
@@ -1254,7 +1259,10 @@ default plugins.
 
 ## Release notes (garage-hq)
 
-`nixpkgs/home-manager/ai/release-notes.nix` (imported by `garage-hq.nix`), code
+Off since 2026-12-09: the import in `garage-hq.nix` is commented out, so the
+job below doesn't run; uncomment it and rebuild to turn it back on.
+
+`nixpkgs/home-manager/ai/release-notes.nix` (normally imported by `garage-hq.nix`), code
 `hermes/release-notes/release_notes.py`, tests
 `/usr/bin/python3 -I -B hermes/release-notes/tests/test_release_notes.py`.
 A launchd job (`com.ksotis.release-notes`, every 10 minutes) DMs a fixed Thai
