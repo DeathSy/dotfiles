@@ -345,14 +345,20 @@ it up as a new hub instead):
 The workstation (SSH alias `workstation`, 4× RTX 3090, no NVLink) serves
 Qwen4-35B-A3B in FP8 with vLLM, OpenAI-compatible, model name
 `qwen4-35b-a3b`, on port 18083 of all its interfaces: loopback, the office LAN
-(`192.168.105.9`) and Tailscale (`100.126.217.42`). Every `/v1` request needs
-`Authorization: Bearer <key>` (pass `workstation/vllm-qwen4-api-key`; on the
-workstation `~/vllm-qwen4/api-key.env`, mode 600, loaded by the unit's
-`EnvironmentFile` so the key isn't on the command line); without it the
-answer is 401. `GET /health` needs no key and returns 200 once the model is
-ready. The user chose LAN plus Tailscale with a key on 2026-12-09; the
-workstation's firewall (ufw) is off, so the bind alone decides who can
-connect. On the hub (`dotfiles.ai.localLlm`, enabled in
+and Tailscale (the addresses are in the private repo's notes, not here). The
+`/v1`, `/v2` and `/inference` routes, which include every generation route,
+need `Authorization: Bearer <key>` (pass `workstation/vllm-qwen4-api-key`; on
+the workstation `~/vllm-qwen4/api-key.env`, mode 600, loaded by the unit's
+`EnvironmentFile`) and answer 401 without it. `GET /health` returns 200 once
+the model is ready. Checked without a key on 2026-12-09: `/health`,
+`/version`, `/load`, `/metrics` and `/tokenize` answer anyway, and
+`/scale_elastic_ep` exists (405 to a GET; a POST was not tried; vLLM's own
+version of it rescales and drains the engine, so at worst someone without the
+key could interrupt serving). The key also
+shows in `ps` on the workstation: vLLM passes it to its Rust frontend inside
+`--args-json` (the journal masks it). The owner chose LAN plus Tailscale with
+the key and accepted those gaps on 2026-12-09, rather than an auth proxy in
+front. On the hub (`dotfiles.ai.localLlm`, enabled in
 `nixpkgs/nix-darwin/ai-hub.nix`) the `local-llm-tunnel` launchd agent forwards
 the workstation's loopback port to the same port here (log
 `~/Library/Logs/local-llm-tunnel.log`), so agents on garage-hq, which has no
