@@ -385,9 +385,9 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `printf 'Authorization: Bearer %s\n' "$(pass show workstation/qwen4-litellm-master-key)" > $H`
   (a `mktemp` file, mode 600, removed afterwards), then
   `curl -s 127.0.0.1:18083/key/generate -H @$H -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b"]}'`.
-  Revoke with `/key/delete` and `{"keys":["sk-…"]}`; each of LiteLLM's 4
-  workers caches validated keys for 60 s, so a revoked key can keep working
-  for up to a minute (restart `llm-gateway` when it must stop at once). The
+  Revoke with `/key/delete` and `{"keys":["sk-…"]}`; LiteLLM caches
+  validated keys for up to 60 s, so restart `llm-gateway` when a revoked key
+  must stop at once (that also drops every session pin). The
   salt key (pass `workstation/qwen4-litellm-salt-key`) encrypts stored keys:
   never change it.
 - **LiteLLM** (node6, `~/llm-gateway`): pinned `litellm[proxy]==1.113.0` in
@@ -410,25 +410,42 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   key), so its prefix cache keeps hitting; a new conversation goes to a
   random worker (`simple-shuffle`; `least-busy` sent every conversation that
   started on an idle cluster to the same node). LiteLLM 1.113 reads the
-  conversation id from `x-claude-code-session-id` (Claude Code), the
-  `session-id`/`session_id`/`thread-id`/`conversation_id` headers (Codex),
-  `x-session-id` (OpenCode, pi), `x-litellm-session-id` or
-  `metadata.session_id`; requests without one get no pin. A failing worker is
-  cooled down after its first error for 60 s with up to 3 retries elsewhere
-  (`allowed_fails: 0`, `num_retries: 3`), and its sessions re-pin to the new
-  worker (`session_affinity_repin_on_failover`). Per-key affinity
-  (`deployment_affinity`) is off: it pinned all of a key's conversations to
-  one node. Tested by simulating each client's headers, not yet with every
-  real client.
+  conversation id from `x-litellm-trace-id` (wins over everything), any
+  `x-<name>-session-id` header (Claude Code's `x-claude-code-session-id`),
+  `x-session-id` (pi; OpenCode per LiteLLM, not checked with a real
+  OpenCode), `x-litellm-session-id`, Codex's `session-id`/`session_id`/
+  `thread-id`/`conversation_id` headers (only with a Codex User-Agent),
+  Anthropic `metadata.user_id` ending in `_session_<id>`, or body
+  `metadata.session_id`; ids need at least 8 characters of
+  `[A-Za-z0-9_-]`. Requests without one get no pin. A worker that answers
+  5xx, times out, 401 or 429 is cooled down for 60 s after its first error
+  and the request retried on up to 2 others (`allowed_fails: 0`,
+  `num_retries: 2`, so while all four are up one bad request can't cool them all); 404s never cool
+  a worker (`allowed_fails_policy: NotFoundErrorAllowedFails: 1000`) and other
+  4xx such as context-length 400s never do. A session pinned to a cooled
+  worker re-pins to whichever worker answers its next turn
+  (`session_affinity_repin_on_failover`). With all four cooled, LiteLLM
+  answers 429 until a cooldown ends. Restarting `llm-gateway` drops every
+  pin, so each active conversation recomputes its prefix once.
+  `responses_api_deployment_check` rejects an unknown `previous_response_id`
+  with 403 before it reaches a worker (vLLM keeps no response store).
+  Per-key affinity (`deployment_affinity`) is off: it pinned all of a key's
+  conversations to one node. Tested by simulating each client's headers, and
+  with real pi and the Claude Code headers; not end to end with every real
+  client.
 - **Client setup** (base URL `http://<node6>:18083`, own `sk-` key, model
   `qwen4-35b-a3b`): Claude Code `ANTHROPIC_BASE_URL=<base>`,
-  `ANTHROPIC_AUTH_TOKEN=<key>`, `ANTHROPIC_MODEL` and
-  `ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4-35b-a3b` (LiteLLM serves
-  `/v1/messages`); Codex a `model_providers` entry with
-  `base_url = "<base>/v1"`, `env_key`, and `wire_api = "chat"` (the Responses
-  API works too, but `previous_response_id` doesn't: vLLM keeps no response
-  store); OpenCode an `@ai-sdk/openai-compatible` provider with
-  `baseURL = "<base>/v1"`; pi `~/.pi/agent/models.json` with `compat`
+  `ANTHROPIC_AUTH_TOKEN=<key>`, and `ANTHROPIC_MODEL`,
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`,
+  `ANTHROPIC_DEFAULT_OPUS_MODEL` (and optionally `CLAUDE_CODE_SUBAGENT_MODEL`)
+  all set to `qwen4-35b-a3b`, so subagents and `/model` picks don't ask for a
+  Claude model (LiteLLM serves `/v1/messages`); Codex a `model_providers`
+  entry with `base_url = "<base>/v1"`, `env_key` and `wire_api = "responses"`
+  (current Codex refuses `"chat"`; it must not rely on `previous_response_id`,
+  which vLLM can't serve; not yet tested end to end with a real Codex);
+  OpenCode an `@ai-sdk/openai-compatible` provider with
+  `baseURL = "<base>/v1"`; pi `~/.pi/agent/models.json` (`baseUrl` =
+  `<base>/v1`) with `compat`
   `sendSessionAffinityHeaders: true`, `sessionAffinityFormat: "openrouter"`
   and `supportsMidConvoSystemMessages: true`. Keep the thinking level fixed
   within a conversation (it's part of the first system block, so changing it
