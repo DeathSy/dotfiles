@@ -34,6 +34,7 @@ in
     ./trust-worktree.nix
     ./hc-worker.nix
     ./gateway.nix
+    ./local-llm.nix
     ./release-notes-options.nix
   ];
 
