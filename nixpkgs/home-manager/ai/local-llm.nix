@@ -1,12 +1,12 @@
 { config, lib, ... }:
 
-# Local LLM: the LiteLLM gateway of the workstation cluster (OpenAI-compatible
-# API, model `qwen4-35b-a3b`, per-user keys; the owner's is pass
-# workstation/qwen4-gateway-key) on the workstation (node6), port 18083
-# (docs/ai-setup.md, "Local LLM"). This tunnels the workstation's loopback port
-# to the same port on this Mac's loopback only. While the server is down the tunnel stays up:
-# ssh accepts each connection and then closes it, so clients see a reset or an
-# empty reply rather than "connection refused".
+# Local LLM: the LiteLLM gateway of the workstation cluster
+# (OpenAI-compatible API, model `qwen4-35b-a3b`, per-user keys; the owner's is
+# pass workstation/qwen4-gateway-key) on the workstation (node6), port 18083
+# (docs/ai-setup.md, "Local LLM"). This tunnels the workstation's loopback
+# port to the same port on this Mac's loopback only. While the gateway is
+# down the tunnel stays up: ssh accepts each connection and then closes it, so
+# clients see a reset or an empty reply rather than "connection refused".
 let
   cfg = config.dotfiles.ai.localLlm;
   home = config.home.homeDirectory;

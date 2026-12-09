@@ -366,12 +366,17 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   model). For plain answers send `"reasoning_effort": "none"`; the other
   levels are `low`, `high` and `xhigh`, and leaving it out gives the model's
   default. LiteLLM returns the reasoning as `reasoning_content`.
-- **Keys per person or app:** on node6, with the master key (pass
-  `workstation/qwen4-litellm-master-key`, admin only):
-  `curl -s localhost:18083/key/generate -H "Authorization: Bearer $MASTER"
-  -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b"]}'`;
-  revoke with `/key/delete` and `{"keys":["sk-…"]}`. The salt key (pass
-  `workstation/qwen4-litellm-salt-key`) encrypts stored keys: never change it.
+- **Keys per person or app:** from garage-hq through the tunnel, with the
+  master key (pass `workstation/qwen4-litellm-master-key`, admin only) in a
+  header file so it isn't on a command line:
+  `printf 'Authorization: Bearer %s\n' "$(pass show workstation/qwen4-litellm-master-key)" > $H`
+  (a `mktemp` file, mode 600, removed afterwards), then
+  `curl -s 127.0.0.1:18083/key/generate -H @$H -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b"]}'`.
+  Revoke with `/key/delete` and `{"keys":["sk-…"]}`; each of LiteLLM's 4
+  workers caches validated keys for 60 s, so a revoked key can keep working
+  for up to a minute (restart `llm-gateway` when it must stop at once). The
+  salt key (pass `workstation/qwen4-litellm-salt-key`) encrypts stored keys:
+  never change it.
 - **LiteLLM** (node6, `~/llm-gateway`): pinned `litellm[proxy]==1.113.0` in
   `litellm-venv`, `config.yaml` (env references only, request timeout 1800 s,
   `turn_off_message_logging`, `store_prompts_in_spend_logs: false`), admin UI
@@ -379,10 +384,14 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   PostgreSQL 16 from apt on node6 over its unix socket with peer auth (role
   `workstation06`, db `litellm`, no password). Prisma's client is generated
   once after install (`prisma generate --schema …/litellm/proxy/schema.prisma`).
-  systemd user unit `llm-gateway`.
+  systemd user unit `llm-gateway`; it waits up to 3 minutes for PostgreSQL
+  (`pg_isready`) before starting and pulls in `llm-router`. Recovery after a
+  node6 reboot hasn't been tested yet.
 - **Router** (node6): `vllm-router==0.1.17` in `router-venv`, `router.sh`,
   unit `llm-router` (Restart=always), workers listed in
-  `~/llm-gateway/workers.txt` (restart the unit after editing). Policy
+  `~/llm-gateway/workers.txt` (one URL per line, `#` comments allowed;
+  restart the unit after editing). node6's own worker is listed as
+  `http://127.0.0.1:18084`. Policy
   `cache_aware` with `--balance-abs-threshold 4 --balance-rel-threshold 1.5`:
   with the defaults (32 / 1.1) every request sharing a long prefix, such as
   pi's system prompt, landed on one node. It forwards the client's
@@ -390,10 +399,15 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   endpoint, so it needs no key of its own. Metrics on
   `127.0.0.1:29000/metrics` (`vllm_router_processed_requests_total`,
   `prefix_routing_decisions_total`, `worker_health`).
-- **Workers** (each node, `~/vllm-qwen4`): vLLM nightly `0.35.0rc1.dev625`
+- **Workers** (each node, `~/vllm-qwen4`): model
+  `~/models/Qwen4-35B-A3B-FP8` (`Qwen/Qwen4-35B-A3B-FP8`, revision
+  `96ea0a8503ca`, 60.2 GB, verify with `sha256sum -c SHA256SUMS` in that
+  folder); vLLM nightly `0.35.0rc1.dev625`
   with torch `2.14.0+cu130` in `.venv`; nodes 3–5 were built offline from
   node6's uv cache and `uv pip freeze` lock. `serve.sh`: `0.0.0.0:18084`,
-  tensor parallel 4, `--gpu-memory-utilization 0.90`, FP8 KV cache,
+  tensor parallel 4, `--gpu-memory-utilization 0.90`, FP8 KV cache
+  (node6's unit sets `VLLM_HOST=127.0.0.1`, so its worker listens on loopback
+  only),
   `--max-model-len 600000` pinned on every node (the auto values differed,
   632k–854k), MTP speculative decoding (3 tokens), prefix caching,
   `--enable-scale-out` (the router needs its render endpoint; without it
@@ -403,13 +417,16 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   which fails). Internal key (pass `workstation/qwen4-internal-key`) in
   `api-key.env` (mode 600); vLLM passes it to its Rust frontend inside
   `--args-json`, so it shows in `ps`. systemd user unit `vllm-qwen4`
-  (KillMode=mixed, restart on failure, linger on, starts at boot); a start
+  (KillMode=mixed, restarts 60 s after a failure with no start limit, linger
+  on, starts at boot); a start
   takes 1.5–2 minutes, longer the first time while kernels compile. Triton
   needs `python3.12-dev` on the node.
-- **No firewall** (the owner's choice, 2026-12-09): the workers' generation
-  routes need the internal key, but `/metrics`, `/tokenize`, render and
+- **No firewall** (the owner's choice, 2026-12-09): on the workers of nodes
+  3–5 every `/v1` route (render included) and `/inference` needs the internal
+  key, but `/health`, `/version`, `/load`, `/metrics`, `/tokenize` and
   `/scale_elastic_ep` (which can disrupt serving) answer anyone on the office
-  LAN, and so do LiteLLM's port and node6's.
+  LAN. LiteLLM on node6 is reachable from the LAN and Tailscale and needs a
+  key for everything except `/health/liveliness`; its admin UI is off.
 - **Measured** 2026-12-09 through LiteLLM: about 250 tok/s for one stream,
   1.1k tok/s total at 8 streams, 2.1k at 16 and 2.7k at 32. With one worker
   stopped, requests kept succeeding and the worker rejoined on its own.
@@ -420,10 +437,17 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   kernel needed a driver no longer in the archive.
 - **Operating:** tell the claude-config session before stopping or starting
   any of these units; the GPUs on all four nodes are taken while they run.
-  Rollback: node6's pre-cluster `serve.sh`, `api-key.env` and unit are kept as
-  `*.pre-cluster` (single server on 18083 with the old key, pass
-  `workstation/vllm-qwen4-api-key`); disable `llm-gateway` and `llm-router`
-  first so LiteLLM doesn't take 18083 at the next boot.
+  Nothing alerts when a worker is down (the router just skips it); check on
+  node6 with `curl -s 127.0.0.1:29000/metrics | grep worker_health` (1 =
+  healthy). The router can't tune its render deadline in 0.1.17, so very long
+  prompts may fall back to load-based routing; watch
+  `prefix_routing_decisions_total{outcome="missing_tokens"}`.
+  Rollback to the single server: on node6 `systemctl --user disable --now
+  llm-gateway llm-router`, copy the `*.pre-cluster` files back over
+  `~/vllm-qwen4/serve.sh`, `~/vllm-qwen4/api-key.env` and the unit,
+  `systemctl --user daemon-reload` and restart `vllm-qwen4` (node6 on 18083
+  with the old key, pass `workstation/vllm-qwen4-api-key`), then point pi
+  back at that key.
 
 On the hub (`dotfiles.ai.localLlm`, enabled in
 `nixpkgs/nix-darwin/ai-hub.nix`) the `local-llm-tunnel` launchd agent forwards
