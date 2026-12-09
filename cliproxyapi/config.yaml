@@ -22,7 +22,7 @@ plugins:
     dir: "@HOME@/.cli-proxy-api/plugins"
     configs:
         headroom:
-            enabled: true
+            enabled: false
             endpoint: http://127.0.0.1:8787/v1/compress
             compress_user_messages: false
             stats_path: @HOME@/.cli-proxy-api/plugins/data/headroom/stats.json

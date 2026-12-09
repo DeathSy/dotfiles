@@ -95,13 +95,13 @@ With the gateway enabled (every host) it also manages `env.ANTHROPIC_BASE_URL`,
 
 ## Gateway hosts
 
-The gateway (CLIProxyAPI with the OAuth logins, plus Headroom) runs on the AI
+The gateway (CLIProxyAPI with the OAuth logins) runs on the AI
 hub, **garage-hq**, which took it over from garage-server (see
 [Moving the gateway server to garage-hq](#moving-the-gateway-server-to-garage-hq)).
 Its host file imports `nixpkgs/nix-darwin/ai-hub.nix`, which declares the
 `cliproxyapi` brew service (started on every rebuild unless
 `dotfiles.ai.gateway.server.startService` is off) and sets
-`dotfiles.ai.gateway.server.enable`, and `ai/headroom.nix`. On the hub a
+`dotfiles.ai.gateway.server.enable`. On the hub a
 rebuild also:
 
 - writes `/opt/homebrew/etc/cliproxyapi.conf` from `cliproxyapi/config.yaml`
@@ -109,11 +109,18 @@ rebuild also:
   doesn't exist yet or is still the example Homebrew installs (kept as
   `cliproxyapi.conf.example`); CLIProxyAPI rewrites it itself. The template binds the proxy to
   `127.0.0.1`; an existing config keeps its own `host`.
-- runs the Headroom proxy as the `ai.headroom.proxy` LaunchAgent, adds
-  the Headroom server to `ai-bootstrap` and installs
-  `cliproxyapi-headroom-build`. To drop Headroom, remove the `ai/headroom.nix`
-  import from the host file (and the `plugins.configs.headroom` block from the
-  CLIProxyAPI config).
+
+Headroom (a compression proxy CLIProxyAPI calls through its `headroom`
+plugin) is off since 2026-12-09: it saved about 3% of tokens (4.84B → 4.70B
+since 2026-11-15) for about 280 ms per request and 900 MB of RAM. The module
+`ai/headroom.nix` is kept but not imported, and the plugin is
+`enabled: false` in `cliproxyapi/config.yaml` and the live
+`/opt/homebrew/etc/cliproxyapi.conf` (CLIProxyAPI reloads that file on save,
+no restart needed). To turn it back on: set the plugin's `enabled: true` in
+the live config, uncomment the import in the host file, rebuild, and run
+`ai-bootstrap` and `cliproxyapi-headroom-build` (steps 7 and 8 below). The
+module runs the proxy as the `ai.headroom.proxy` LaunchAgent, adds the
+Headroom server to `ai-bootstrap` and installs `cliproxyapi-headroom-build`.
 
 Every other host (**garage**, the personal Mac, and **garage-server**, which
 still never sleeps) gets no CLIProxyAPI, config,
@@ -392,14 +399,14 @@ agents back:
      (`npm uninstall -g @googleworkspace/cli`) so the Homebrew one wins on
      `PATH`.
 7. Run `ai-bootstrap`. It installs what Nix and Homebrew don't cover (the
-   `claude` native installer, `graphify`, on the hub the Headroom server
+   `claude` native installer, `graphify`, and, when Headroom is on, the Headroom server
    with its proxy extras: `uv tool install --python 3.13 'headroom-ai[all]'`,
    redone when the proxy can't import them), skills from their sources
    (find-skills, frontend-design, graphify), Claude Code
    marketplaces and plugins, and MCP servers (`ai-mcp-add`: the user-scope
    ones plus `mcp.projectServers`; it never rewrites `~/.claude.json`). It skips anything already present and can be
    re-run.
-8. On the hub, build the Headroom plugin for CLIProxyAPI:
+8. Only with Headroom on (off since 2026-12-09), build its plugin for CLIProxyAPI on the hub:
    `cliproxyapi-headroom-build`, then `brew services restart cliproxyapi`.
 9. Authenticate the HTTP MCP servers (figma, monday, wispr-flow, ticktick,
    neon from the neon-postgres plugin, and per-project ones) from `/mcp` inside

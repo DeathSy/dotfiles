@@ -1,8 +1,8 @@
 # The AI hub role, imported by the hub's nixpkgs/hosts/<host>.nix: the
 # CLIProxyAPI gateway for every Mac (the others reach it through an SSH
 # tunnel, docs/ai-setup.md), and the Mac where the Claude Code sessions run.
-# It never sleeps. Headroom stays a separate import in the host file
-# (ai/headroom.nix).
+# It never sleeps. Headroom (ai/headroom.nix) is a separate, opt-in import
+# in the host file; it is off since 2026-12-09.
 { config, ... }: {
   imports = [ ./never-sleep.nix ];
 

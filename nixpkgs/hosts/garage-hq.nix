@@ -24,7 +24,7 @@
   home-manager.users.ksotis.imports = [
     ../home-manager/ai/hermes.nix
     ../home-manager/ai/release-notes.nix
-    ../home-manager/ai/headroom.nix
+    # ../home-manager/ai/headroom.nix  # off since 2026-12-09, see docs/ai-setup.md
     ../home-manager/ai-usage-exporter.nix
     ../home-manager/token-usage-exporter.nix
     ../home-manager/herdr.nix
