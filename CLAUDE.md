@@ -38,7 +38,7 @@ This dotfiles repository uses a modular Nix flake configuration to manage:
 - `nixpkgs/nix-darwin/macos.nix` - macOS settings (defaults, Dock, keyboard, trackpad, firewall, power; the host names come from `flake.nix` and `nixpkgs/hosts/`) and Hammerspoon's updater settings, captured from the live machine
 - `nixpkgs/nix-darwin/vorssaint.nix` - Vorssaint menu bar app settings, captured from the live app
 - `nixpkgs/nix-darwin/hotkeys.nix` - System keyboard shortcuts, captured from the live machine, plus ⌃1…⌃9 and ⌃⌥⌘1…7 to switch to Desktop 1–16
-- `nixpkgs/nix-darwin/ai-hub.nix` - The AI hub role, imported by a host file: the CLIProxyAPI gateway for every Mac and `never-sleep.nix` (the Mac never sleeps). Headroom (`nixpkgs/home-manager/ai/headroom.nix`) is a separate, opt-in import in the host file, off since 2026-12-09 (see `docs/ai-setup.md`)
+- `nixpkgs/nix-darwin/ai-hub.nix` - The AI hub role, imported by a host file: the CLIProxyAPI gateway for every Mac and `never-sleep.nix` (the Mac never sleeps). Headroom (`nixpkgs/home-manager/ai/headroom.nix`) is a separate, opt-in import in the host file, off since 2026-12-09 (kept for re-enabling; see `docs/ai-setup.md`)
 - `nixpkgs/nix-darwin/jankyborders.nix` - JankyBorders, a border around the focused window (imported by `garage.nix` only)
 - `nixpkgs/home-manager/home.nix` - User packages, dotfile linking, services
 - `nixpkgs/home-manager/desktop.nix` - Login items (`dotfiles.desktop.loginApps`: the shared ones here, host-only ones in `nixpkgs/hosts/<host>.nix`) and default browser/mail/PDF handlers (`dotfiles.desktop.browser` is Safari unless the host sets it; garage uses Chrome)

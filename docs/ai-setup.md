@@ -111,14 +111,18 @@ rebuild also:
   `127.0.0.1`; an existing config keeps its own `host`.
 
 Headroom (a compression proxy CLIProxyAPI calls through its `headroom`
-plugin) is off since 2026-12-09: it saved about 3% of tokens (4.84B → 4.70B
-since 2026-11-15) for about 280 ms per request and 900 MB of RAM. The module
+plugin) has been off since 2026-12-09: it cut input tokens by about 3%
+(4.84B before compression → 4.70B after, 2026-11-15 to 2026-12-09) for about
+280 ms per request and 900 MB of RAM. The module
 `ai/headroom.nix` is kept but not imported, and the plugin is
 `enabled: false` in `cliproxyapi/config.yaml` and the live
 `/opt/homebrew/etc/cliproxyapi.conf` (CLIProxyAPI reloads that file on save,
-no restart needed). To turn it back on: set the plugin's `enabled: true` in
-the live config, uncomment the import in the host file, rebuild, and run
-`ai-bootstrap` and `cliproxyapi-headroom-build` (steps 7 and 8 below). The
+no restart needed; verified 2026-12-09). To turn it back on: uncomment the
+import in the host file, rebuild, run `ai-bootstrap` and
+`cliproxyapi-headroom-build` (steps 7 and 8 below), and only once the proxy
+answers on port 8787 set the plugin's `enabled: true` in the live config and
+in `cliproxyapi/config.yaml` (earlier, every request waits for 8787 to fail
+before falling back). The
 module runs the proxy as the `ai.headroom.proxy` LaunchAgent, adds the
 Headroom server to `ai-bootstrap` and installs `cliproxyapi-headroom-build`.
 
@@ -234,7 +238,7 @@ rollback:
 
 1. Set up garage-hq as in [New machine](#new-machine) with
    `./init.sh garage-hq`, skipping the CLIProxyAPI logins in step 6. Its
-   `cliproxyapi` is installed but stays stopped. Build the Headroom plugin
+   `cliproxyapi` is installed but stays stopped. If Headroom is on, build its plugin
    there with `cliproxyapi-headroom-build` (step 8); don't copy the dylib,
    and skip step 8's `brew services restart cliproxyapi` (and the restarts
    the build command and the rebuild suggest): garage-hq's gateway starts
