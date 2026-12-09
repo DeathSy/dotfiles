@@ -113,17 +113,31 @@ rebuild also:
 Headroom (a compression proxy CLIProxyAPI calls through its `headroom`
 plugin) has been off since 2026-12-09: it cut input tokens by about 3%
 (4.84B before compression → 4.70B after, 2026-11-15 to 2026-12-09) for about
-280 ms per request and 900 MB of RAM. The module
-`ai/headroom.nix` is kept but not imported, and the plugin is
-`enabled: false` in `cliproxyapi/config.yaml` and the live
-`/opt/homebrew/etc/cliproxyapi.conf` (CLIProxyAPI reloads that file on save,
-no restart needed; verified 2026-12-09). To turn it back on: uncomment the
-import in the host file, rebuild, run `ai-bootstrap` and
-`cliproxyapi-headroom-build` (steps 7 and 8 below), and only once the proxy
-answers on port 8787 set the plugin's `enabled: true` in the live config and
-in `cliproxyapi/config.yaml` (earlier, every request waits for 8787 to fail
-before falling back). The
-module runs the proxy as the `ai.headroom.proxy` LaunchAgent, adds the
+280 ms per request and 900 MB of RAM. The module `ai/headroom.nix` is kept
+but not imported. The `headroom-ai` uv tool, the plugin dylib and the
+`plugins.configs.headroom` block (in `cliproxyapi/config.yaml` and the live
+`/opt/homebrew/etc/cliproxyapi.conf`) are removed; CLIProxyAPI reloads that
+file on save, no restart needed (verified 2026-12-09).
+
+To turn it back on: uncomment the import in the host file, rebuild, run
+`ai-bootstrap` and `cliproxyapi-headroom-build` (steps 7 and 8 below), and
+only once the proxy answers on port 8787, add this block under `plugins:` in
+the live config and in `cliproxyapi/config.yaml` (with `@HOME@` there).
+Earlier, every request would wait for 8787 to fail before falling back.
+
+```yaml
+    configs:
+        headroom:
+            enabled: true
+            endpoint: http://127.0.0.1:8787/v1/compress
+            compress_user_messages: false
+            stats_path: @HOME@/.cli-proxy-api/plugins/data/headroom/stats.json
+            timeout_ms: 10000
+            min_chars: 512
+            target_ratio: 0.5
+```
+
+The module runs the proxy as the `ai.headroom.proxy` LaunchAgent, adds the
 Headroom server to `ai-bootstrap` and installs `cliproxyapi-headroom-build`.
 
 Every other host (**garage**, the personal Mac, and **garage-server**, which
