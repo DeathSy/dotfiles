@@ -352,8 +352,8 @@ private notes, not here (public repo).
 
 ```
 client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
-                     └─▶ vllm-router, node6 loopback 18090 (cache_aware)
-                           └─▶ vLLM workers, port 18084 on nodes 3–6 (internal key)
+                     └─▶ vLLM workers, port 18084 on nodes 3–6 (internal key),
+                         one pinned worker per conversation (session affinity)
 ```
 
 - **Clients** use `http://<node6>:18083/v1` (on garage-hq
@@ -399,9 +399,44 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `workstation06`, db `litellm`, no password). Prisma's client is generated
   once after install (`prisma generate --schema …/litellm/proxy/schema.prisma`).
   systemd user unit `llm-gateway`; it waits up to 3 minutes for PostgreSQL
-  (`pg_isready`) before starting and pulls in `llm-router`. Recovery after a
-  node6 reboot hasn't been tested yet.
-- **Router** (node6): `vllm-router==0.1.17` in `router-venv`, `router.sh`,
+  (`pg_isready`) before starting. Recovery after a node6 reboot hasn't been
+  tested yet. One process (`--num_workers 1`): the session pins, rate limits
+  and the key cache live in process memory and there's no Redis, so more
+  processes would split them.
+- **Routing (in LiteLLM since 2026-12-09)**: the four workers are four
+  deployments of `qwen4-35b-a3b` (ids `qwen4-node3`…`qwen4-node6`; the serving
+  one is in the `x-litellm-model-id` response header). `session_affinity`
+  pins each conversation to one worker for 2 h (refreshed on use, scoped per
+  key), so its prefix cache keeps hitting; a new conversation goes to a
+  random worker (`simple-shuffle`; `least-busy` sent every conversation that
+  started on an idle cluster to the same node). LiteLLM 1.113 reads the
+  conversation id from `x-claude-code-session-id` (Claude Code), the
+  `session-id`/`session_id`/`thread-id`/`conversation_id` headers (Codex),
+  `x-session-id` (OpenCode, pi), `x-litellm-session-id` or
+  `metadata.session_id`; requests without one get no pin. A failing worker is
+  cooled down after its first error for 60 s with up to 3 retries elsewhere
+  (`allowed_fails: 0`, `num_retries: 3`), and its sessions re-pin to the new
+  worker (`session_affinity_repin_on_failover`). Per-key affinity
+  (`deployment_affinity`) is off: it pinned all of a key's conversations to
+  one node. Tested by simulating each client's headers, not yet with every
+  real client.
+- **Client setup** (base URL `http://<node6>:18083`, own `sk-` key, model
+  `qwen4-35b-a3b`): Claude Code `ANTHROPIC_BASE_URL=<base>`,
+  `ANTHROPIC_AUTH_TOKEN=<key>`, `ANTHROPIC_MODEL` and
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen4-35b-a3b` (LiteLLM serves
+  `/v1/messages`); Codex a `model_providers` entry with
+  `base_url = "<base>/v1"`, `env_key`, and `wire_api = "chat"` (the Responses
+  API works too, but `previous_response_id` doesn't: vLLM keeps no response
+  store); OpenCode an `@ai-sdk/openai-compatible` provider with
+  `baseURL = "<base>/v1"`; pi `~/.pi/agent/models.json` with `compat`
+  `sendSessionAffinityHeaders: true`, `sessionAffinityFormat: "openrouter"`
+  and `supportsMidConvoSystemMessages: true`. Keep the thinking level fixed
+  within a conversation (it's part of the first system block, so changing it
+  invalidates the whole cached prefix), and let clients send earlier
+  reasoning back (dropping it stops the cache at the system prompt).
+- **Router** (node6, disabled since 2026-12-09, kept for a possible later
+  `kv_aware` setup; LiteLLM's previous config is `config.yaml.router`):
+  `vllm-router==0.1.17` in `router-venv`, `router.sh`,
   unit `llm-router` (Restart=always), workers listed in
   `~/llm-gateway/workers.txt` (one URL per line, `#` comments allowed;
   restart the unit after editing). node6's own worker is listed as
@@ -442,9 +477,12 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   LAN. LiteLLM on node6 is reachable from the LAN and Tailscale and needs a
   key for everything except `/health/liveliness`; its admin console at `/ui`
   needs the console login.
-- **Measured** 2026-12-09 through LiteLLM: about 250 tok/s for one stream,
-  1.1k tok/s total at 8 streams, 2.1k at 16 and 2.7k at 32. With one worker
-  stopped, requests kept succeeding and the worker rejoined on its own.
+- **Measured** 2026-12-09 through LiteLLM: about 210–250 tok/s for one
+  stream and 2.7k tok/s total at 32 streams, with the router and with
+  LiteLLM's own routing alike. With a conversation's worker stopped, its next
+  turns went to another worker in 0.1–0.2 s and stayed there. Within one
+  conversation 94–100% of each prompt came from the prefix cache, in whole
+  1088-token units (Qwen4's hybrid layout).
 - **What it replaced:** node3's Open WebUI stack (`qwen-vllm`, `litellm`,
   `tts-facade`) and node4's `typhoon` llama.cpp server are disabled, with
   their unit files saved in `~/qwen4-migration/` on each node. node4 moved to
@@ -452,12 +490,17 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   kernel needed a driver no longer in the archive.
 - **Operating:** tell the claude-config session before stopping or starting
   any of these units; the GPUs on all four nodes are taken while they run.
-  Nothing alerts when a worker is down (the router just skips it); check on
-  node6 with `curl -s 127.0.0.1:29000/metrics | grep worker_health` (1 =
-  healthy). The router can't tune its render deadline in 0.1.17, so very long
-  prompts may fall back to load-based routing; watch
-  `prefix_routing_decisions_total{outcome="missing_tokens"}`.
-  Rollback to the single server: on node6 `systemctl --user disable --now
+  Nothing alerts when a worker is down (LiteLLM just cools it down); check
+  each worker's `/health` on port 18084, or `journalctl --user -u
+  llm-gateway` for connection errors. Cache hit rate per worker:
+  `vllm:prefix_cache_hits_total` / `vllm:prefix_cache_queries_total` on its
+  `/metrics`. Research on further cache improvements (TP2×PP2, host-RAM
+  offload, cross-node sharing): `~/studio/.claude/plans/qwen4-cache-research.md`
+  on garage-hq.
+  Rollback to the router: restore `config.yaml.router`, `litellm.sh.router`
+  and `llm-gateway.service.router`, `systemctl --user enable --now
+  llm-router`, daemon-reload and restart `llm-gateway`. Rollback to the single
+  server: on node6 `systemctl --user disable --now
   llm-gateway llm-router`, copy the `*.pre-cluster` files back over
   `~/vllm-qwen4/serve.sh`, `~/vllm-qwen4/api-key.env` and the unit,
   `systemctl --user daemon-reload` and restart `vllm-qwen4` (node6 on 18083
