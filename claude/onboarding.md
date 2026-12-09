@@ -69,7 +69,7 @@ Your ~/.claude/CLAUDE.md is already loaded; this covers what it doesn't make obv
 - A Bash `timeout` doesn't stop the command. After about 600 s (the cap; larger values aren't enforced as written) Claude Code hands control back and the command keeps running in the background, holding CPU, slots and locks; in a background teammate a call once blocked for over 10 hours (2026-10-24/25). Keep `timeout` at 600000 or below, and give long or heavy commands their own deadline: a wrapper that kills its process group, like digital-portal's `.tools/run-limited.sh`. macOS has no `timeout` binary.
 
 ## The shared container host
-- The VM is garage-server's rootless `podman-machine-default` (arm64). The Linux workstation is retired.
+- The VM is garage-server's rootless `podman-machine-default` (arm64). The Linux workstation is retired as a container host; it now fronts the office Qwen4 cluster (vLLM Qwen4-35B-A3B on the workstation and office nodes 3–5, all their GPUs): a LiteLLM gateway on its :18083 for the tailnet and office LAN, key in pass `workstation/qwen4-gateway-key`. Setup, units and node addresses: the shared notes.
 - The rpa Steel stack's deploys refuse while a browser is busy.
 - Changes to the VM or its runtime (`podman machine set`/`stop`/`start`, Podman upgrades on garage-server, `containers.conf`/registries changes) need the user's go first, then an announcement to claude-config.
 - `podman login` on garage-hq stores credentials in garage-hq's ~/.config/containers/auth.json. If a push can't reach a registry from garage-server (e.g. a LAN-only registry like PCS Harbor), report it.
