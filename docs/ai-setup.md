@@ -493,13 +493,24 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   on, starts at boot); a start
   takes 1.5–2 minutes, longer the first time while kernels compile. Triton
   needs `python3.12-dev` on the node.
-- **No firewall** (the owner's choice, 2026-12-09): on the workers of nodes
-  3–5 every `/v1` route (render included) and `/inference` needs the internal
-  key, but `/health`, `/version`, `/load`, `/metrics`, `/tokenize` and
-  `/scale_elastic_ep` (which can disrupt serving) answer anyone on the office
-  LAN. LiteLLM on node6 is reachable from the LAN and Tailscale and needs a
-  key for everything except `/health/liveliness`; its admin console at `/ui`
-  needs the console login.
+- **No firewall** (the owner's choice, 2026-12-09): on all four workers
+  (node6's on its office-LAN address since 2026-12-10) every `/v1` route
+  (render included) and `/inference` needs the internal key, but `/health`,
+  `/version`, `/load`, `/metrics`, `/tokenize` and `/scale_elastic_ep` (which
+  can disrupt serving) answer anyone on the office LAN, and so does each
+  node's `prometheus-node-exporter` on port 9100 (system and GPU stats).
+  LiteLLM on node6 is reachable from the LAN and Tailscale and needs a key
+  for everything except `/health/liveliness`; its admin console at `/ui`
+  needs the console login, and `/metrics/` the `monitoring-viewer` key (read-only `proxy_admin_viewer`, limited to `/metrics` by `allowed_routes`).
+- **Personal data in metrics:** LiteLLM's Prometheus metrics carry
+  `user_email`, `client_ip` and `user_agent` labels, so colleagues' emails,
+  IPs and client versions reach Prometheus on garage-server (30-day
+  retention). The owner chose on 2026-12-10 to keep collecting them for now
+  and to let already-stored series expire rather than delete them. To stop
+  it: add `prometheus_exclude_labels: [user_email, client_ip, user_agent,
+  end_user]` under `litellm_settings` in `~/llm-gateway/config.yaml` and
+  restart `llm-gateway` (not a Prometheus `labeldrop`, which would merge
+  series).
 - **Measured** 2026-12-09 through LiteLLM: about 210–250 tok/s for one
   stream and 2.7k tok/s total at 32 streams, with the router and with
   LiteLLM's own routing alike. With a conversation's worker stopped, its next
