@@ -7,7 +7,10 @@ description: Find AppMan's current compliance documents (policies PM-*, procedur
 
 The source of truth is **FR-HR-001 "Document Master List"**, a Google Sheet:
 https://docs.google.com/spreadsheets/d/1ax2iJLFefGOJBtoIYFr1aqzgGsGFIsqvQgZG5JdvyLU (tabs CER, AN, AIMS, PM, PP, FR, WI, SP).
-Each row has the code, the current name and version, the owner and review date; the name cell links to the document.
+Each row has the code, the current name and version, the owner and review date. Use the link in the Doc Name cell: it
+opens the current file. The link in the "Document Retention" cell ("1 previous version") is the superseded file on purpose.
+With raw `gws`, the name-cell link is a smart chip: read it with `gws sheets spreadsheets get ... includeGridData` and the
+`chipRuns` field.
 
 Always look a document up there first. Searching Drive by filename finds stale copies, and filenames often carry the wrong
 version (a questionnaire once cited old versions and the COO had to correct them).
@@ -29,10 +32,8 @@ Run it from a directory outside any repo (e.g. `cd /private/tmp`). Code taxonomy
 `references/master-list.md`; the live sheet wins when they differ. The vault's `SaaS/shared/company-policies-master-list.md`
 is older (2026-05): don't cite versions from it.
 
-## Known gaps in the sheet (2026-12-10)
+## Known gap in the sheet (2026-12-10)
 
-- The CER links for ISO 27001 and CSA STAR open the expired certificates (renamed EXPIRED-2025 / EXPIRED-2024). The current
-  ones are "APPMAN-ISO/IEC-27001-2026" and "APPMAN-CSA-STAR-2026": search Drive for those names.
 - The FR-SS-001 link opens a filled incident report, not the blank form.
 
 ## Rules
