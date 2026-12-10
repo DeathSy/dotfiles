@@ -70,17 +70,18 @@ Rankings, higher = better. Cost reflects what i actually pay (OpenAI and Google 
 | Sol (`gpt-6.2-sol`)         | Codex       | 9    | 8            | 5     |
 | Astra (`gpt-6.2-astra`)     | Codex       | 8    | 9            | 6     |
 | DeepSeek V4.1 Flash (`openrouter/deepseek/deepseek-v4.1-flash`) | pi | 8 | 6 | 4 |
+| Qwen4 35B-A3B (`workstation/qwen4-35b-a3b`) | pi | 10 | 5 | 4 |
 
-DeepSeek is paid per token via OpenRouter (~$0.3–0.6 per task), unlike near-free Codex and agy (Artificial Analysis, Nov 2026: Intelligence 33, Coding Agent 37).
+Qwen4 runs free on the office GPU cluster. DeepSeek is paid per token via OpenRouter (~$0.3–0.6 per task).
 
 Who gets what:
 
 - Standard coding (implement to spec, bug fixes, refactors), docs, slides and presentations: agy Neon high (`gemini-4-neon-xhigh` only for hard edits; ~21 min each). If agy hits its quota, rerun the brief in Codex Sol.
-- Bulk/mechanical work (renames, fixtures, migrations, test fixes): Codex Sol at medium/high effort. Trivial exact-spec jobs (boilerplate, small edits): DeepSeek in pi first, also the backup when Codex and agy hit quota. Never DeepSeek for reviews, user-facing or high-stakes work.
+- Bulk/mechanical work (renames, fixtures, migrations, test fixes): Codex Sol at medium/high effort. Low-judgment jobs (boilerplate, small edits, scripted runs, captures): Qwen4 in pi first; DeepSeek if it is down or falls short, also the backup when Codex and agy hit quota. Never Qwen4 or DeepSeek for reviews, user-facing or high-stakes work.
 - Hard analysis, investigations and second opinions without edits: Codex Astra xhigh.
 - User-facing and high-stakes work: the main session (opus), or fable when needed.
 - Don't use Luna.
-- Always use the newest model of each tier: check `agy models`, `codex debug models` and `pi --list-models deepseek` and update the ids here. The Claude names are aliases that resolve to the latest. Neon, Sol, Astra, DeepSeek and haiku scores are estimates (Neon leads Artificial Analysis' Coding Agent Index, Astra its Intelligence Index, Nov 2026); adjust them after use.
+- Always use the newest model of each tier: check `agy models`, `codex debug models` and `pi --list-models deepseek` and update the ids here. The Claude names are aliases that resolve to the latest. Neon, Sol, Astra, DeepSeek, Qwen4 and haiku scores are estimates; adjust them after use.
 - These are defaults, not limits: if output doesn't meet the bar, redo it with a stronger model without asking. Cost is a tie-breaker only; for anything that ships, intelligence > taste > cost.
 
 ## Task board
