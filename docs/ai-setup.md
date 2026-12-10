@@ -387,7 +387,7 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   header file so it isn't on a command line:
   `printf 'Authorization: Bearer %s\n' "$(pass show workstation/qwen4-litellm-master-key)" > $H`
   (a `mktemp` file, mode 600, removed afterwards), then
-  `curl -s 127.0.0.1:18083/key/generate -H @$H -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b"]}'`.
+  `curl -s 127.0.0.1:18083/key/generate -H @$H -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b","qwen4-35b-a3b-raw"]}'`.
   Revoke with `/key/delete` and `{"keys":["sk-…"]}`; LiteLLM caches
   validated keys for up to 60 s, so restart `llm-gateway` when a revoked key
   must stop at once (that also drops every session pin). The
@@ -456,6 +456,25 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   within a conversation (it's part of the first system block, so changing it
   invalidates the whole cached prefix), and let clients send earlier
   reasoning back (dropping it stops the cache at the system prompt).
+- **Language filter (since 2026-12-10)**: Qwen4 slips stray Chinese,
+  Vietnamese, Korean, Russian or Arabic words into Thai answers at
+  temperature 1.0 (about half of Thai answers did). Each worker therefore runs
+  a vLLM logits processor (`~/vllm-qwen4/plugins/thai_en_filter.py`,
+  `--logits-processors thai_en_filter:ThaiEnglishOnly` in `serve.sh`) that
+  bans every token containing CJK, kana, Hangul, Cyrillic, Arabic, Hebrew,
+  Indic, Lao/Myanmar/Khmer or Vietnamese-only letters. Thai, ASCII, accented
+  Latin, Greek, symbols and emoji stay allowed; Croatian Đ/đ is blocked too.
+  Measured: 0/20 leaking answers with it, 10/20 without; no change in speed,
+  GSM8K or MMLU-Pro. **`qwen4-35b-a3b-raw`** is the same model on the same
+  workers (shared cache) without the filter, for work that must write other
+  scripts (translation, i18n files, Japanese data); every key and user that
+  has `qwen4-35b-a3b` also has it, so give new keys both. It sets
+  `extra_body: {vllm_xargs: {script_filter: "off"}}` in its LiteLLM
+  deployments (ids `qwen4-node3-raw`…`qwen4-node6-raw`); a direct request to
+  a worker can send the same `vllm_xargs`. Rollback: `serve.sh.pre-langfilter`
+  per worker, `config.yaml.pre-langfilter` and
+  `models-acl.pre-langfilter.json` (the models lists before) on node6. Plan:
+  `~/studio/.claude/plans/qwen4-langfilter.md` on garage-hq.
 - **Router** (node6, disabled since 2026-12-09, kept for a possible later
   `kv_aware` setup; LiteLLM's previous config is `config.yaml.router`):
   `vllm-router==0.1.17` in `router-venv`, `router.sh`,
