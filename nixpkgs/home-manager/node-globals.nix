@@ -1,7 +1,7 @@
 { lib, ... }:
 let
   # Global npm tools installed into nvm's Node 22.
-  packages = [ "pnpm" "yarn" "vercel" "@mermaid-js/mermaid-cli" "depcheck" "clawdhub" "marked" "neon" "@pascal-app/cli" ];
+  packages = [ "pnpm" "yarn" "vercel" "@mermaid-js/mermaid-cli" "depcheck" "clawdhub" "marked" "neon" ];
 in {
   home.activation.node-globals = lib.hm.dag.entryAfter [ "writeBoundary" ] ''
     (
