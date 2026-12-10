@@ -375,9 +375,12 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   in there; it still administers everything over the API. Usage per key
   (requests, prompt and completion tokens) is recorded in the
   `LiteLLM_SpendLogs` table, which the console reads; prompts and responses
-  aren't stored. Spend is 0 because the model has no price set: rate and
-  token limits per key work without one, but budgets need a notional
-  `input_cost_per_token`/`output_cost_per_token` in `model_info`.
+  aren't stored. Spend uses Qwen Cloud's list prices, set on every
+  deployment in `model_info` ($0.06 / $0.36 per million input / output
+  tokens, $0.003 cached input; since 2026-12-10). Workers don't report cached
+  tokens yet, so cached input is charged at the full input price and input
+  spend is overstated. Rate and token limits per key work regardless; budgets
+  need the prices.
 - **Keys per person or app** without the console: from garage-hq through the
   tunnel, with the
   master key (pass `workstation/qwen4-litellm-master-key`, admin only) in a
@@ -390,7 +393,9 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   must stop at once (that also drops every session pin). The
   salt key (pass `workstation/qwen4-litellm-salt-key`) encrypts stored keys:
   never change it.
-- **LiteLLM** (node6, `~/llm-gateway`): pinned `litellm[proxy]==1.113.0` in
+- **LiteLLM** (node6, `~/llm-gateway`): pinned `litellm[proxy]==1.113.0` (plus
+  `prometheus-client==0.26.0`, which the `prometheus` callback needs; without
+  it LiteLLM fails at startup) in
   `litellm-venv`, `config.yaml` (env references only, request timeout 1800 s,
   `turn_off_message_logging`, `store_prompts_in_spend_logs: false`), admin
   console on (`UI_USERNAME`/`UI_PASSWORD`), secrets in `gateway.env` (mode
@@ -456,8 +461,8 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `vllm-router==0.1.17` in `router-venv`, `router.sh`,
   unit `llm-router` (Restart=always), workers listed in
   `~/llm-gateway/workers.txt` (one URL per line, `#` comments allowed;
-  restart the unit after editing). node6's own worker is listed as
-  `http://127.0.0.1:18084`. Policy
+  restart the unit after editing). node6's own worker is listed by its
+  office-LAN address. Policy
   `cache_aware` with `--balance-abs-threshold 4 --balance-rel-threshold 1.5`:
   with the defaults (32 / 1.1) every request sharing a long prefix, such as
   pi's system prompt, landed on one node. It forwards the client's
@@ -472,8 +477,9 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   with torch `2.14.0+cu130` in `.venv`; nodes 3–5 were built offline from
   node6's uv cache and `uv pip freeze` lock. `serve.sh`: `0.0.0.0:18084`,
   tensor parallel 4, `--gpu-memory-utilization 0.90`, FP8 KV cache
-  (node6's unit sets `VLLM_HOST=127.0.0.1`, so its worker listens on loopback
-  only),
+  (node6's unit sets `VLLM_HOST` to its office-LAN address, so its worker is
+  reachable from the office LAN, for LiteLLM and Prometheus, but not over
+  Tailscale),
   `--max-model-len 600000` pinned on every node (the auto values differed,
   632k–854k), MTP speculative decoding (3 tokens), prefix caching,
   `--enable-scale-out` (the router needs its render endpoint; without it
@@ -514,6 +520,19 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `/metrics`. Research on further cache improvements (TP2×PP2, host-RAM
   offload, cross-node sharing): `~/studio/.claude/plans/qwen4-cache-research.md`
   on garage-hq.
+- **Monitoring** (since 2026-12-10): the homelab Grafana has a separate
+  `Qwen4 cluster` dashboard (stack and scrape jobs in `~/studio/home/monitoring`,
+  its README). Each node runs `prometheus-node-exporter` (Ubuntu package,
+  `--no-install-recommends`, port 9100; node6 on its office-LAN address, nodes
+  3–5 on all interfaces) with a textfile collector, and
+  `qwen4-gpu-metrics.timer` (every 15 s, as user `prometheus`) writes per-GPU
+  `nvidia_gpu_*` metrics from `nvidia-smi` into it
+  (`/usr/local/bin/qwen4-gpu-metrics`; `nvidia_gpu_up 0` when `nvidia-smi`
+  fails). LiteLLM serves `/metrics/` (callback `prometheus`, auth required) to
+  a key of the `monitoring-viewer` user (role `proxy_admin_viewer`, key
+  restricted to `/metrics` with `allowed_routes`; pass
+  `workstation/qwen4-litellm-monitoring-viewer-key`). The exporters answer
+  anyone on the office LAN without a key.
   Rollback to the router: restore `config.yaml.router`, `litellm.sh.router`
   and `llm-gateway.service.router`, `systemctl --user enable --now
   llm-router`, daemon-reload and restart `llm-gateway`. Rollback to the single
