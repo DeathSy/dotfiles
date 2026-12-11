@@ -183,7 +183,9 @@ class SandboxVectors(Base):
                 "sys.exit(0 if all(q(os.getpid(),b'mach-lookup',2,n) for n in "
                 "(b'com.apple.dnssd.service',b'com.apple.nsurlsessiond',"
                 "b'com.apple.securityd.systemkeychain')) "
-                "and q(os.getpid(),b'mach-register',2,b'com.pisbx.test') else 1)")
+                "and q(os.getpid(),b'mach-register',2,b'com.pisbx.test') "
+                "and q(os.getpid(),b'file-read-data',1,b'/dev/tty.debug-console') "
+                "and q(os.getpid(),b'file-read-data',1,b'/dev/cu.debug-console') else 1)")
         self.allowed(f'/usr/bin/python3 -I -c "{code}"')
 
     def test_clipboard_blocked(self):
