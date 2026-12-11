@@ -7,7 +7,7 @@ Reads incrementally from
   ~/.claude/projects/**/*.jsonl  (Claude Code: appended bytes, message.usage per reply, deduped by message.id)
   ~/.codex/sessions/**/*.jsonl   (Codex: appended bytes, token_count events, last_token_usage per turn)
   ~/.pi/agent/sessions/**/*.jsonl and ~/.cache/pi-sandboxed/*/agent/sessions/**/*.jsonl
-                                 (pi: appended bytes, usage of each assistant message entry)
+                                 (pi: appended bytes, usage of assistant messages, usage entries, compactions, branch summaries)
   ~/.gemini/antigravity-cli/conversations/*.db  (agy: new gen_metadata rows, protobuf; see agy_generation)
 and re-reads Hermes' session_model_usage table each run (read-only, per-row counter deltas) from
   ~/.hermes/state.db and ~/.hermes/profiles/*/state.db
@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -100,19 +101,42 @@ def claude_usage(rec, seen, not_before=None):
     }
 
 
-def pi_usage(rec, not_before=None):
-    if not isinstance(rec, dict) or rec.get("type") != "message":
+def pi_model(name):
+    # OpenRouter ids carry a vendor prefix (deepseek/deepseek-v4.1-flash).
+    return str(name or "unknown").rsplit("/", 1)[-1]
+
+
+def pi_usage(rec, ctx, not_before=None):
+    """Usage of a pi entry: assistant messages, `usage` entries (cache warming, extensions), and compaction /
+    branch summaries (no model of their own: the file's last assistant model). ctx keeps that model and the
+    session header's time, which replaces not_before when the file is read from the start: pi sets it when it
+    creates the file, and entries copied in by /fork keep their older timestamps."""
+    if not isinstance(rec, dict):
+        return None
+    kind = rec.get("type")
+    if kind == "session":
+        ctx.setdefault("start", record_time(rec))
         return None
     if not_before is not None:
-        t = record_time(rec)
-        if t is not None and t < not_before:
+        t, start = record_time(rec), ctx.get("start")
+        if t is not None and t < (start if start is not None else not_before):
             return None  # an entry copied in from an earlier session (fork)
-    msg = rec.get("message")
-    if not isinstance(msg, dict) or msg.get("role") != "assistant" or not isinstance(msg.get("usage"), dict):
+    if kind == "message":
+        msg = rec.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            return None
+        # responseModel names what openrouter/auto picked.
+        model = ctx["model"] = pi_model(msg.get("responseModel") or msg.get("model"))
+        usage = msg.get("usage")
+    elif kind == "usage":
+        model, usage = pi_model(rec.get("model")), rec.get("usage")
+    elif kind in ("compaction", "branch_summary"):
+        model, usage = ctx.get("model", "unknown"), rec.get("usage")
+    else:
         return None
-    usage = msg["usage"]  # input excludes cache reads (totalTokens = input + output + cacheRead + cacheWrite)
-    # OpenRouter ids carry a vendor prefix (deepseek/deepseek-v4.1-flash); responseModel names what openrouter/auto picked.
-    model = str(msg.get("responseModel") or msg.get("model") or "unknown").rsplit("/", 1)[-1]
+    if not isinstance(usage, dict):
+        return None
+    # input excludes cache reads and writes; output includes reasoning.
     return model, {
         "input": usage.get("input"),
         "output": usage.get("output"),
@@ -330,9 +354,11 @@ def scan(state):
             continue
         for path in root.glob(pattern):
             try:
-                st = path.stat()
+                st = path.lstat()
             except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue  # pi-sandboxed runs can write their agent dir: no FIFOs or symlinks
             key = str(path)
             entry = files.get(key)
             born = getattr(st, "st_birthtime", st.st_mtime)
@@ -346,7 +372,10 @@ def scan(state):
             if st.st_ino != entry.get("ino") or st.st_size < entry["offset"]:
                 entry.update(offset=0, ino=st.st_ino, seen=[], ctx={})  # replaced or truncated file
             try:
-                with path.open("rb") as fh:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        continue  # swapped since the lstat
                     fh.seek(entry["offset"])
                     data = fh.read()
             except OSError:
@@ -355,7 +384,8 @@ def scan(state):
             end = data.rfind(b"\n") + 1  # only complete lines; a half-written line waits for the next run
             seen, ctx = entry.setdefault("seen", []), entry.setdefault("ctx", {})
             for line in data[:end].splitlines():
-                if b'"usage"' not in line and b"token_count" not in line and b"turn_context" not in line:
+                if (b'"usage"' not in line and b"token_count" not in line and b"turn_context" not in line
+                        and b'"type":"session"' not in line):
                     continue
                 try:
                     rec = json.loads(line)
@@ -364,7 +394,7 @@ def scan(state):
                 if provider == "claude-code":
                     got = claude_usage(rec, seen, not_before)
                 elif provider == "pi":
-                    got = pi_usage(rec, not_before)
+                    got = pi_usage(rec, ctx, not_before)
                 else:
                     got = codex_usage(rec, ctx)
                 if got is None:
