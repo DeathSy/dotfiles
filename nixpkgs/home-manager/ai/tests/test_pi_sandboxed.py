@@ -109,6 +109,14 @@ class SandboxVectors(Base):
         self.blocked("mkdir -p x/.GIT")
         self.blocked("mkdir -p y && echo 'gitdir: /tmp/e' > y/.git")
 
+    def test_git_in_tmpdir_allowed(self):
+        self.allowed('git init -q "$TMPDIR/r"')
+
+    def test_preferences_blocked(self):
+        self.blocked("defaults read com.apple.Terminal")
+        self.blocked("defaults write pisbx.test.probe k v")
+        self.assertFalse(os.path.exists(os.path.join(HOME, "Library/Preferences/pisbx.test.probe.plist")))
+
     def test_clipboard_blocked(self):
         self.blocked("echo pisbx | pbcopy")
         self.blocked("pbpaste")
@@ -196,6 +204,46 @@ class WrapperRefusals(Base):
     def test_exit_code_passed_through(self):
         r = self.wrapper("--run", "--", "/bin/bash", "-c", "exit 7")
         self.assertEqual(r.returncode, 7)
+
+
+class MainRepoValidation(unittest.TestCase):
+    """The main checkout becomes readable too: it may not be HOME or inside a protected tree."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pisbx", WRAPPER)
+        self.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.m)
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="pisbx-home-", dir="/private/tmp"))
+        self.m.HOME = os.path.join(self.tmp, "home")
+        os.makedirs(self.m.HOME)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def worktree_of(self, main):
+        g = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q", main], check=True)
+        subprocess.run(g + ["-C", main, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        wt = os.path.join(self.tmp, "wt-" + os.path.basename(main))
+        subprocess.run(g + ["-C", main, "worktree", "add", "-q", wt, "-b", "w"], check=True)
+        return wt
+
+    def test_main_repo_in_protected_tree(self):
+        wt = self.worktree_of(os.path.join(self.m.HOME, ".config", "r"))
+        with self.assertRaises(self.m.Fail):
+            self.m.worktree_root(wt)
+
+    def test_main_repo_is_home(self):
+        wt = self.worktree_of(self.m.HOME)
+        with self.assertRaises(self.m.Fail):
+            self.m.worktree_root(wt)
+
+    def test_ordinary_repo_ok(self):
+        wt = self.worktree_of(os.path.join(self.tmp, "proj"))
+        top, main = self.m.worktree_root(wt)
+        self.assertEqual(top, os.path.realpath(wt))
+        self.assertEqual(main, os.path.join(self.tmp, "proj"))
 
 
 class PiMode(Base):

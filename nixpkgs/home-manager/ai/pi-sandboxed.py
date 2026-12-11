@@ -70,17 +70,20 @@ def worktree_root(cwd):
     except OSError:
         raise Fail("can't read the worktree's registration in its git dir")
     if registered != top or subprocess.run(
-            ["git", "-C", cwd, "config", "--get", "core.worktree"], capture_output=True).returncode == 0:
+            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd,
+             "config", "--get", "core.worktree"], capture_output=True).returncode == 0:
         raise Fail(f"{top} isn't the worktree git registered (core.worktree is set?)")
     if inside(gitdir, top) or inside(common, top):
         raise Fail(f"{top} contains its own git dir (a repo nested in another task's tree?)")
-    if not top.startswith("/") or inside(HOME, top):
-        raise Fail(f"refusing worktree {top}")
-    for p in PROTECTED:
-        prot = os.path.join(HOME, p)
-        if inside(top, prot) or inside(prot, top):
-            raise Fail(f"refusing a worktree at or around ~/{p}")
     main_repo = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+    # Both trees become readable in the sandbox: neither may cover HOME or a protected tree.
+    for label, tree in (("worktree", top), ("main checkout", main_repo)):
+        if not tree.startswith("/") or inside(HOME, tree):
+            raise Fail(f"refusing {label} {tree}")
+        for p in PROTECTED:
+            prot = os.path.join(HOME, p)
+            if inside(tree, prot) or inside(prot, tree):
+                raise Fail(f"refusing a {label} at or around ~/{p}")
     return top, main_repo
 
 
@@ -193,12 +196,16 @@ def main(argv):
         # Interactive pi needs the terminal's foreground group, so it shares ours (Ctrl-C reaches
         # both). Non-interactive runs get their own group, killed whole afterwards so no sandboxed
         # background process keeps editing the worktree after the run.
-        own_group = not os.isatty(0)
-        holder = {}
+        # With any terminal attached the child stays in our group (else reading /dev/tty would
+        # stop it with SIGTTIN). Reaping can't catch a child that calls setsid(): see the docs.
+        own_group = not any(os.isatty(fd) for fd in (0, 1, 2))
+        holder = {"pending": []}
 
         def forward(signum, _frame):
             c = holder.get("child")
-            if c is not None and c.poll() is None:
+            if c is None:
+                holder["pending"].append(signum)
+            elif c.poll() is None:
                 c.send_signal(signum)
 
         for s in (signal.SIGTERM, signal.SIGHUP):
@@ -206,6 +213,8 @@ def main(argv):
         signal.signal(signal.SIGINT, forward if own_group else signal.SIG_IGN)
         child = holder["child"] = subprocess.Popen(sb, env=env, start_new_session=False,
                                                    preexec_fn=os.setpgrp if own_group else None)
+        for signum in holder["pending"]:
+            child.send_signal(signum)
         rc = child.wait()
         if own_group:
             try:

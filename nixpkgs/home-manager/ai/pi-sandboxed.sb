@@ -21,7 +21,7 @@
 ;; No `.git` path component anywhere (any case: APFS is case-insensitive). A nested repo or a
 ;; redirected `.git` file could run hooks / fsmonitor commands later, outside the sandbox, when the
 ;; main session runs git in this worktree.
-(deny file-write* (regex #"/\.[gG][iI][tT](/|$)"))
+(deny file-write* (require-all (subpath (param "WORKTREE")) (regex #"/\.[gG][iI][tT](/|$)")))
 
 ;; ── Reads under HOME: nothing by default (names stay visible, contents don't) ...
 (deny file-read-data file-read-xattr (subpath (param "HOME")))
@@ -70,7 +70,30 @@
   (literal (string-append (param "HOME") "/.npm/_auth"))
   (literal (string-append (param "HOME") "/.npmrc"))
   (literal (string-append (param "HOME") "/.netrc"))
-  (literal (string-append (param "HOME") "/.git-credentials")))
+  (literal (string-append (param "HOME") "/.git-credentials"))
+  (subpath (string-append (param "HOME") "/.config"))
+  (subpath (string-append (param "HOME") "/.gemini"))
+  (subpath (string-append (param "HOME") "/.docker"))
+  (subpath (string-append (param "HOME") "/.kube"))
+  (subpath (string-append (param "HOME") "/.local/state"))
+  (subpath (string-append (param "HOME") "/.local/share/claude"))
+  (subpath (string-append (param "HOME") "/.local/share/containers"))
+  (subpath (string-append (param "HOME") "/.local/share/herdr-core"))
+  (subpath (string-append (param "HOME") "/.local/share/hermes-inbox"))
+  (subpath (string-append (param "HOME") "/.local/share/hermes-monday-mcp"))
+  (subpath (string-append (param "HOME") "/.local/share/tailscale"))
+  (subpath (string-append (param "HOME") "/.local/share/uv/credentials"))
+  (subpath (string-append (param "HOME") "/.cli-proxy-api"))
+  (subpath (string-append (param "HOME") "/.agent-browser"))
+  (subpath (string-append (param "HOME") "/mac-secrets"))
+  (subpath (string-append (param "HOME") "/studio/personal/dotfiles-private"))
+  (literal (string-append (param "HOME") "/.cargo/credentials"))
+  (literal (string-append (param "HOME") "/.cargo/credentials.toml")))
+;; ~/.config is dark except git's own config (not its credentials file).
+(allow file-read-data file-read-xattr file-read-metadata
+  (subpath (string-append (param "HOME") "/.config/git")))
+(deny file-read-data file-read-xattr file-read-metadata
+  (literal (string-append (param "HOME") "/.config/git/credentials")))
 
 ;; ── Network: only TCP to the Qwen4 gateway (garage-hq's tunnel on localhost:18083). No internet,
 ;; no other localhost services (rpa, CLIProxyAPI, Prometheus...), no unix sockets (hc, ssh-agent,
@@ -83,6 +106,11 @@
 (deny signal)
 (allow signal (target same-sandbox))
 (deny appleevent-send)
+;; Preferences go through cfprefsd, around the file rules: no reading or writing app defaults
+;; (a Terminal startup command or a URL handler would run later, outside). Nor launching via
+;; LaunchServices, submitting launchd jobs, authorization rights or distributed notifications.
+(deny user-preference-read user-preference-write)
+(deny lsopen job-creation authorization-right-obtain distributed-notification-post)
 (deny mach-lookup
   (global-name "com.apple.coreservices.launchservicesd")
   (global-name "com.apple.SecurityServer")
