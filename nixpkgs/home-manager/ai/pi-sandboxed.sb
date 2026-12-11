@@ -35,7 +35,8 @@
   (subpath "/private/var/folders")
   (subpath "/Users/Shared")
   (subpath "/Volumes")
-  (regex #"^/dev/ttys[0-9]+$"))
+  (regex #"^/dev/tty[A-Za-z0-9]+$")
+  (regex #"^/dev/pty[A-Za-z0-9]+$"))
 ;; ... except the task's own trees and the toolchains and caches builds need.
 (allow file-read-data file-read-xattr
   (subpath (param "WORKTREE"))

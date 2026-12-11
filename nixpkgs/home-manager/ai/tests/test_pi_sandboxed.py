@@ -158,9 +158,20 @@ class SandboxVectors(Base):
                 self.blocked(f'cat "{path}"')
             finally:
                 os.unlink(path)
-        other_tty = next((f"/dev/{n}" for n in sorted(os.listdir("/dev")) if n.startswith("ttys")), None)
-        if other_tty:
-            self.blocked(f'head -c 0 < "{other_tty}"')
+        import pty
+        master, slave = pty.openpty()
+        try:
+            name = os.ttyname(slave)
+            probe = (f"import os;os.open({name!r},os.O_RDONLY|os.O_NONBLOCK|os.O_NOCTTY)")
+            outside = subprocess.run(["/usr/bin/python3", "-I", "-c", probe])
+            self.assertEqual(outside.returncode, 0, "probe must work outside")
+            self.blocked(f'/usr/bin/python3 -I -c "{probe}"')
+        finally:
+            os.close(master)
+            os.close(slave)
+        for legacy in ("/dev/ttyp0", "/dev/ptyp0"):
+            if os.path.exists(legacy):
+                self.blocked(f"/usr/bin/python3 -I -c \"import os;os.open('{legacy}',os.O_RDONLY|os.O_NONBLOCK|os.O_NOCTTY)\"")
 
     def test_no_links_or_clones(self):
         self.blocked("echo x > a1 && ln a1 a2")
@@ -171,7 +182,8 @@ class SandboxVectors(Base):
                 "q.argtypes=[c.c_int,c.c_char_p,c.c_int];"
                 "sys.exit(0 if all(q(os.getpid(),b'mach-lookup',2,n) for n in "
                 "(b'com.apple.dnssd.service',b'com.apple.nsurlsessiond',"
-                "b'com.apple.securityd.systemkeychain')) else 1)")
+                "b'com.apple.securityd.systemkeychain')) "
+                "and q(os.getpid(),b'mach-register',2,b'com.pisbx.test') else 1)")
         self.allowed(f'/usr/bin/python3 -I -c "{code}"')
 
     def test_clipboard_blocked(self):
@@ -258,6 +270,26 @@ class WrapperRefusals(Base):
             r = self.wrapper(*args)
             self.assertEqual(r.returncode, 2, args)
 
+    def test_subdirectory_refused(self):
+        os.makedirs(os.path.join(self.wt, "sub"), exist_ok=True)
+        r = self.wrapper("--run", "--", "/usr/bin/true", cwd=os.path.join(self.wt, "sub"))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("worktree's root", r.stderr)
+
+    def test_cleanup_does_not_follow_symlinked_agent_dir(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("pisbx2", WRAPPER)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        victim = os.path.join(self.tmp, "victim")
+        os.makedirs(victim, exist_ok=True)
+        with open(os.path.join(victim, "models.json"), "w") as f:
+            f.write("keep")
+        link = os.path.join(self.tmp, "agentlink")
+        os.symlink(victim, link)
+        m.remove_key(link)
+        self.assertTrue(os.path.exists(os.path.join(victim, "models.json")))
+
     def test_exit_code_passed_through(self):
         r = self.wrapper("--run", "--", "/bin/bash", "-c", "exit 7")
         self.assertEqual(r.returncode, 7)
@@ -276,7 +308,12 @@ class MainRepoValidation(unittest.TestCase):
         os.makedirs(self.m.HOME)
 
     def tearDown(self):
+        os.chdir(HERE)
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def root(self, wt):
+        os.chdir(wt)  # worktree_root checks the process's actual cwd
+        return self.m.worktree_root(wt)
 
     def worktree_of(self, main):
         g = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
@@ -289,12 +326,12 @@ class MainRepoValidation(unittest.TestCase):
     def test_main_repo_in_protected_tree(self):
         wt = self.worktree_of(os.path.join(self.m.HOME, ".config", "r"))
         with self.assertRaises(self.m.Fail):
-            self.m.worktree_root(wt)
+            self.root(wt)
 
     def test_main_repo_is_home(self):
         wt = self.worktree_of(self.m.HOME)
         with self.assertRaises(self.m.Fail):
-            self.m.worktree_root(wt)
+            self.root(wt)
 
     def test_gitdir_must_be_a_worktree_of_its_repo(self):
         wt = self.worktree_of(os.path.join(self.tmp, "proj2"))
@@ -305,7 +342,7 @@ class MainRepoValidation(unittest.TestCase):
             return real(cwd, *args)
         self.m.git = fake
         with self.assertRaises(self.m.Fail):
-            self.m.worktree_root(wt)
+            self.root(wt)
 
     def test_git_env_cannot_pick_another_repo(self):
         a = self.worktree_of(os.path.join(self.tmp, "projA"))
@@ -315,7 +352,7 @@ class MainRepoValidation(unittest.TestCase):
                                                capture_output=True, text=True).stdout.strip()
         os.environ["GIT_WORK_TREE"] = b
         try:
-            top, _ = self.m.worktree_root(a)
+            top, _ = self.root(a)
         finally:
             os.environ.clear()
             os.environ.update(old)
@@ -323,7 +360,7 @@ class MainRepoValidation(unittest.TestCase):
 
     def test_ordinary_repo_ok(self):
         wt = self.worktree_of(os.path.join(self.tmp, "proj"))
-        top, main = self.m.worktree_root(wt)
+        top, main = self.root(wt)
         self.assertEqual(top, os.path.realpath(wt))
         self.assertEqual(main, os.path.join(self.tmp, "proj"))
 

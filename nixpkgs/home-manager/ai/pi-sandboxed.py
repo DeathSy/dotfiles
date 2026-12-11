@@ -74,8 +74,11 @@ def worktree_root(cwd):
     common = os.path.realpath(os.path.join(cwd, git(cwd, "rev-parse", "--git-common-dir")))
     if gitdir == common:
         raise Fail(f"{top} is a main checkout, not a linked worktree (git worktree add <path> -b <branch>)")
-    if not inside(os.path.realpath(cwd), top):
-        raise Fail(f"the current directory isn't inside the worktree git reported ({top})")
+    # Run from the worktree root, and the directory we're actually in must be the one git described
+    # (same inode): a path swapped between validation and launch can't redirect the sandbox.
+    here, there = os.stat("."), os.stat(top)
+    if os.path.realpath(cwd) != top or (here.st_dev, here.st_ino) != (there.st_dev, there.st_ino):
+        raise Fail(f"run pi-sandboxed from the worktree's root ({top})")
     if os.path.dirname(gitdir) != os.path.join(common, "worktrees"):
         raise Fail(f"{top}: its git dir isn't one of its repo's worktrees")
     # The worktree git itself registered (<common>/worktrees/<id>/gitdir -> <worktree>/.git) must be
@@ -135,6 +138,21 @@ def write_models(agent_dir):
     return path
 
 
+def remove_key(agent_dir, older_than=None):
+    """Unlink agent_dir/models.json without following a symlinked agent dir."""
+    try:
+        dfd = os.open(agent_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        if older_than is None or os.stat("models.json", dir_fd=dfd, follow_symlinks=False).st_mtime < older_than:
+            os.unlink("models.json", dir_fd=dfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dfd)
+
+
 def prune():
     """Drop runs older than KEEP_DAYS, and gateway keys a killed run left behind (older than a day)."""
     now = time.time()
@@ -150,9 +168,7 @@ def prune():
             if stat.S_ISDIR(st.st_mode) and st.st_mtime < cutoff:
                 shutil.rmtree(p, ignore_errors=True)
                 continue
-            key = os.path.join(p, "agent", "models.json")
-            if os.lstat(key).st_mtime < now - 86400:
-                os.unlink(key)
+            remove_key(os.path.join(p, "agent"), older_than=now - 86400)
         except OSError:
             pass
 
@@ -251,10 +267,7 @@ def main(argv):
         return 128 - rc if rc < 0 else rc
     finally:
         if models:
-            try:
-                os.unlink(models)
-            except OSError:
-                pass
+            remove_key(agent_dir)
 
 
 if __name__ == "__main__":
