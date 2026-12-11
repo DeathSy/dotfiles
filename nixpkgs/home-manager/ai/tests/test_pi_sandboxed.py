@@ -149,13 +149,18 @@ class SandboxVectors(Base):
             self.blocked(f'cat "{path}"')
         finally:
             os.unlink(path)
-        host_tmp = os.path.realpath(tempfile.gettempdir())  # the user's /private/var/folders/../T
-        fd, path = tempfile.mkstemp(prefix="pisbx-other-", dir=host_tmp)
-        os.close(fd)
-        try:
-            self.blocked(f'cat "{path}"')
-        finally:
-            os.unlink(path)
+        for d in (os.path.realpath(tempfile.gettempdir()), "/private/var/tmp", "/Users/Shared"):
+            if not os.access(d, os.W_OK):
+                continue
+            fd, path = tempfile.mkstemp(prefix="pisbx-other-", dir=d)
+            os.close(fd)
+            try:
+                self.blocked(f'cat "{path}"')
+            finally:
+                os.unlink(path)
+        other_tty = next((f"/dev/{n}" for n in sorted(os.listdir("/dev")) if n.startswith("ttys")), None)
+        if other_tty:
+            self.blocked(f'head -c 0 < "{other_tty}"')
 
     def test_no_links_or_clones(self):
         self.blocked("echo x > a1 && ln a1 a2")
@@ -165,7 +170,8 @@ class SandboxVectors(Base):
         code = ("import ctypes as c,os,sys;q=c.CDLL(None).sandbox_check;"
                 "q.argtypes=[c.c_int,c.c_char_p,c.c_int];"
                 "sys.exit(0 if all(q(os.getpid(),b'mach-lookup',2,n) for n in "
-                "(b'com.apple.dnssd.service',b'com.apple.nsurlsessiond')) else 1)")
+                "(b'com.apple.dnssd.service',b'com.apple.nsurlsessiond',"
+                "b'com.apple.securityd.systemkeychain')) else 1)")
         self.allowed(f'/usr/bin/python3 -I -c "{code}"')
 
     def test_clipboard_blocked(self):
@@ -300,6 +306,20 @@ class MainRepoValidation(unittest.TestCase):
         self.m.git = fake
         with self.assertRaises(self.m.Fail):
             self.m.worktree_root(wt)
+
+    def test_git_env_cannot_pick_another_repo(self):
+        a = self.worktree_of(os.path.join(self.tmp, "projA"))
+        b = self.worktree_of(os.path.join(self.tmp, "projB"))
+        old = dict(os.environ)
+        os.environ["GIT_DIR"] = subprocess.run(["git", "-C", b, "rev-parse", "--absolute-git-dir"],
+                                               capture_output=True, text=True).stdout.strip()
+        os.environ["GIT_WORK_TREE"] = b
+        try:
+            top, _ = self.m.worktree_root(a)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertEqual(top, os.path.realpath(a))
 
     def test_ordinary_repo_ok(self):
         wt = self.worktree_of(os.path.join(self.tmp, "proj"))

@@ -32,6 +32,14 @@ KEEP_DAYS = 7
 # Host-side commands (git, the key resolver) get this PATH, not the caller's.
 TRUSTED_PATH = f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/bin:/bin"
 GIT = shutil.which("git", path=TRUSTED_PATH) or "/usr/bin/git"
+
+
+def host_env():
+    """Environment for host-side commands: trusted PATH, and no GIT_* variables (GIT_DIR or
+    GIT_WORK_TREE would pick a repository other than the cwd's)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["PATH"] = TRUSTED_PATH
+    return env
 # Trees the worktree must not be inside: the sandbox re-allows reading the worktree, which would
 # otherwise reopen these.
 PROTECTED = [".ssh", ".gnupg", ".password-store", ".aws", ".config", ".codex", ".claude", ".pi",
@@ -48,7 +56,7 @@ def git(cwd, *args):
     # Runs outside the sandbox on a tree the model may have touched: no fsmonitor, no hooks.
     r = subprocess.run([GIT, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                         "-C", cwd, *args], capture_output=True, text=True,
-                       env=dict(os.environ, PATH=TRUSTED_PATH))
+                       env=host_env())
     if r.returncode != 0:
         raise Fail("not inside a git worktree (run pi-sandboxed from the task's worktree)")
     return r.stdout.strip()
@@ -66,6 +74,8 @@ def worktree_root(cwd):
     common = os.path.realpath(os.path.join(cwd, git(cwd, "rev-parse", "--git-common-dir")))
     if gitdir == common:
         raise Fail(f"{top} is a main checkout, not a linked worktree (git worktree add <path> -b <branch>)")
+    if not inside(os.path.realpath(cwd), top):
+        raise Fail(f"the current directory isn't inside the worktree git reported ({top})")
     if os.path.dirname(gitdir) != os.path.join(common, "worktrees"):
         raise Fail(f"{top}: its git dir isn't one of its repo's worktrees")
     # The worktree git itself registered (<common>/worktrees/<id>/gitdir -> <worktree>/.git) must be
@@ -77,7 +87,7 @@ def worktree_root(cwd):
         raise Fail("can't read the worktree's registration in its git dir")
     if registered != top or subprocess.run(
             [GIT, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd,
-             "config", "--get", "core.worktree"], capture_output=True).returncode == 0:
+             "config", "--get", "core.worktree"], capture_output=True, env=host_env()).returncode == 0:
         raise Fail(f"{top} isn't the worktree git registered (core.worktree is set?)")
     if inside(gitdir, top) or inside(common, top):
         raise Fail(f"{top} contains its own git dir (a repo nested in another task's tree?)")
@@ -97,7 +107,7 @@ def resolve_key(value):
     """pi's apiKey: a literal, or "!<shell command>" (run here, outside the sandbox)."""
     if isinstance(value, str) and value.startswith("!"):
         r = subprocess.run(value[1:], shell=True, capture_output=True, text=True, timeout=30, cwd=HOME,
-                           env=dict(os.environ, PATH=TRUSTED_PATH))
+                           env=host_env())
         lines = r.stdout.splitlines()
         if r.returncode != 0 or not lines or not lines[0].strip():
             raise Fail("couldn't resolve the workstation gateway key (pass show ...)")
@@ -115,9 +125,13 @@ def write_models(agent_dir):
         raise Fail("no `workstation` provider in ~/.pi/agent/models.json")
     provider = dict(provider, apiKey=resolve_key(provider.get("apiKey")))
     path = os.path.join(agent_dir, "models.json")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"providers": {"workstation": provider}}, f)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"providers": {"workstation": provider}}, f)
+    except BaseException:
+        os.unlink(path)  # no partial key file left behind
+        raise
     return path
 
 
