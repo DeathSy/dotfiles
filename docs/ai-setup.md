@@ -427,8 +427,9 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `metadata.session_id`; ids need at least 8 characters of
   `[A-Za-z0-9_-]`. Requests without one get no pin. A worker that answers
   5xx, times out, 401 or 429 is cooled down for 60 s after its first error
-  and the request retried on up to 2 others (`allowed_fails: 0`,
-  `num_retries: 2`, so while all three are up one bad request can't cool them all); 404s never cool
+  and the request retried on one other (`allowed_fails: 0`,
+  `num_retries: 1` since 2026-12-11, so one bad request cools at most two of
+  the three workers; with `num_retries: 2` it could cool all three); 404s never cool
   a worker (`allowed_fails_policy: NotFoundErrorAllowedFails: 1000`) and other
   4xx such as context-length 400s never do. A session pinned to a cooled
   worker re-pins to whichever worker answers its next turn
@@ -492,7 +493,7 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   endpoint, so it needs no key of its own. Metrics on
   `127.0.0.1:29000/metrics` (`vllm_router_processed_requests_total`,
   `prefix_routing_decisions_total`, `worker_health`).
-- **Workers** (each node, `~/vllm-qwen4`): model
+- **Workers** (nodes 3, 4 and 6, `~/vllm-qwen4`; node5's copy is kept but disabled): model
   `~/models/Qwen4-35B-A3B-FP8` (`Qwen/Qwen4-35B-A3B-FP8`, revision
   `96ea0a8503ca`, 60.2 GB, verify with `sha256sum -c SHA256SUMS` in that
   folder); vLLM nightly `0.35.0rc1.dev625`
@@ -512,7 +513,7 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `api-key.env` (mode 600); vLLM passes it to its Rust frontend inside
   `--args-json`, so it shows in `ps`. systemd user unit `vllm-qwen4`
   (KillMode=mixed, restarts 60 s after a failure with no start limit, linger
-  on, starts at boot); a start
+  on, starts at boot on nodes 3, 4 and 6; disabled on node5); a start
   takes 1.5–2 minutes, longer the first time while kernels compile. Triton
   needs `python3.12-dev` on the node.
 - **No firewall** (the owner's choice, 2026-12-09): on all three workers
@@ -533,7 +534,7 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   end_user]` under `litellm_settings` in `~/llm-gateway/config.yaml` and
   restart `llm-gateway` (not a Prometheus `labeldrop`, which would merge
   series).
-- **Measured** 2026-12-09 through LiteLLM: about 210–250 tok/s for one
+- **Measured** 2026-12-09 through LiteLLM, with four workers: about 210–250 tok/s for one
   stream and 2.7k tok/s total at 32 streams, with the router and with
   LiteLLM's own routing alike. With a conversation's worker stopped, its next
   turns went to another worker in 0.1–0.2 s and stayed there. Within one
@@ -545,7 +546,8 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   kernel 7.0.0-44 with NVIDIA 595.112, since Ubuntu's module for its previous
   kernel needed a driver no longer in the archive.
 - **Operating:** tell the claude-config session before stopping or starting
-  any of these units, and right before every `llm-gateway` restart (every
+  any of these units (node5's `qimage@1`, `qimage@2` and `image-gateway`
+  included), and right before every `llm-gateway` restart (every
   session's Qwen4 work goes through it; a restart takes about a minute); the
   GPUs on all four nodes are taken while they run.
   Nothing alerts when a worker is down (LiteLLM just cools it down); check
@@ -605,8 +607,10 @@ LiteLLM (node6) ──QIMAGE_INTERNAL_KEY──▶ image-gateway, node5 :18090 (
   `POST /v1/images/generations` (JSON: `prompt`, `size` up to 1 MP with sides
   ≤ 1536 and multiples of 16, default `1024x1024`, `n` ≤ 2, `seed`) and
   `POST /v1/images/edits` (multipart: 1–3 `image` or `image[]` files, `prompt`,
-  `size` default the first image's size). Responses are `b64_json` only.
-  Measured: 1024² ≈ 43 s (40 steps), edits 50–60 s, two requests at once
+  `size` default the first image's size, the same size and `n` limits, `seed`;
+  uploads are downscaled to 1 MP, and images above 50 MP are refused).
+  Responses are `b64_json` only.
+  Measured: 1024² ≈ 43 s (40 steps), edits 50–61 s, two requests at once
   (one per replica); more wait in a queue (503 after 180 s or when 12 are
   waiting). 4 reference images or larger sizes run out of GPU memory on the
   3090s; the gateway refuses them with 400 (an out-of-memory error from a
@@ -615,15 +619,17 @@ LiteLLM (node6) ──QIMAGE_INTERNAL_KEY──▶ image-gateway, node5 :18090 (
   vLLM-Omni at main `c5805fe` in `~/qimage/.venv` (`lock.txt`), model in
   `~/qimage/models/Qwen-Image-2.1@<sha>` (33 GB, every file checked against
   Hugging Face's sha256/blob ids). `serve.sh <1|2>`: BF16 with
-  `--tensor-parallel-size 2 --text-encoder-tp-size 2` (about 19.7 GB idle,
-  22.6 GB peak per GPU). Without `--text-encoder-tp-size` the 17.5 GB text
+  `--tensor-parallel-size 2 --text-encoder-tp-size 2` (about 19.7 GB idle;
+  up to ~23.3 GiB of 24 after heavy requests, since PyTorch keeps what it
+  allocated). Without `--text-encoder-tp-size` the 17.5 GB text
   encoder is copied to each GPU and loading runs out of memory; CPU offload
   and FP8 text-encoder variants also failed on 24 GB cards (details in the
   plan). Systemd user template `qimage@.service` (`HF_HUB_OFFLINE=1`,
   `NCCL_SOCKET_IFNAME=lo`, `GLOO_SOCKET_IFNAME=lo`, `MASTER_ADDR=127.0.0.1`,
   `VLLM_HOST_IP=127.0.0.1`; `ExecStartPost` waits for `/health`; a start takes
-  about a minute). The first start needs the internet once to cache the
-  `kernels-community/activation` hub kernel; it runs offline after that.
+  about a minute). On a fresh setup, run `serve.sh 1` once by hand without
+  `HF_HUB_OFFLINE` so it caches the `kernels-community/activation` hub kernel
+  (public); the units then run offline.
 - **image-gateway** (`~/qimage/image-gateway`, source in the local repo
   `~/studio/workstation-cluster/flux3-gateway` on garage-hq, venv
   `~/qimage/gw-venv`, unit `image-gateway`, env file `~/qimage/gateway.env`
@@ -637,18 +643,26 @@ LiteLLM (node6) ──QIMAGE_INTERNAL_KEY──▶ image-gateway, node5 :18090 (
   ./image-gateway` into `gw-venv`, restart the unit.
 - **LiteLLM entry:** `model: openai/qwen-image-2.1`, `api_base` node5:18090,
   `num_retries: 0` (a queue 503 isn't retried for minutes), `timeout: 900`,
-  zero cost per image, id `qimage-node5`. `seed` passes through.
-- **Exposure:** vLLM-Omni's internal ports are on loopback, except one torch
+  zero cost per image, id `qimage-node5`, and `allowed_fails: 1000` in its
+  `model_info`: with the router's `allowed_fails: 0`, one 503 (out of memory,
+  full queue) would otherwise cool the only image deployment for 60 s, and a
+  deployment-level `allowed_fails` on a single-deployment group keeps it out of
+  cooldown. `seed` passes through.
+- **Exposure:** image-gateway listens on all interfaces at 18090 and relies on
+  its own source-IP allowlist and key. vLLM-Omni's internal ports are on
+  loopback, except one torch
   key-value store port per replica that torch binds on all interfaces; with no
   firewall it is reachable from the office LAN (it doesn't run code, but it
   could disrupt the replica). A host firewall rule would close it.
 - **Rollback to a Qwen4 worker** (minutes): on node5 `systemctl --user disable
   --now image-gateway qimage@1 qimage@2`, wait until `nvidia-smi` shows no
-  qimage processes, `systemctl --user enable --now vllm-qwen4` and wait for its
-  `/health` on 18084; on node6 restore `config.yaml.pre-flux3` (or remove the
-  `qimage-node5` entry from the current one), restart `llm-gateway` (tell
-  claude-config first) and put the owner key's models list back from
-  `~/studio/.claude/plans/owner-key-models.pre-qimage.json` on garage-hq.
+  `vLLM-Omni` processes, `systemctl --user enable --now vllm-qwen4` and wait for its
+  `/health` on 18084; on node6 restore `config.yaml.pre-flux3` (the only
+  backup that still has `qwen4-node5` and `qwen4-node5-raw`; it also has
+  `num_retries: 2`, right for four workers), restart `llm-gateway` (tell
+  claude-config first), put the owner key's models list back from
+  `~/studio/.claude/plans/owner-key-models.pre-qimage.json` on garage-hq, and
+  remove `qwen-image-2.1` from any other key it was granted to.
 
 ## Resuming agents in herdr after a reboot
 
