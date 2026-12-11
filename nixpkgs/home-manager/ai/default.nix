@@ -33,6 +33,7 @@ in
     ./codex.nix
     ./trust-worktree.nix
     ./hc-worker.nix
+    ./pi-sandboxed.nix
     ./gateway.nix
     ./local-llm.nix
     ./release-notes-options.nix

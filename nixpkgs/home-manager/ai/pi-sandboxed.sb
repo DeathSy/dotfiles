@@ -1,0 +1,73 @@
+(version 1)
+;; pi-sandboxed: macOS sandbox for pi (Qwen4) with a shell. Parameters (absolute, realpath'd):
+;;   HOME      the user's home
+;;   WORKTREE  the task's linked git worktree (the only project files it may change)
+;;   SBXTMP    a private temp dir for this run (TMPDIR)
+;;   AGENTDIR  pi's agent dir for this run (models.json with the gateway key, sessions)
+;; Everything not denied below is allowed: reading code, toolchains (node, python, git), running
+;; processes inside the sandbox. Children inherit the sandbox.
+(allow default)
+
+;; Writes: only the worktree, the run's temp dir and pi's agent dir.
+(deny file-write*)
+(allow file-write*
+  (subpath (param "WORKTREE"))
+  (subpath (param "SBXTMP"))
+  (subpath (param "AGENTDIR"))
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$")
+  (literal "/dev/dtracehelper"))
+;; The worktree's `.git` file says where its git dir is; redirecting it could plant hooks that run
+;; outside the sandbox later. Git metadata itself (the common dir) isn't writable at all.
+(deny file-write* (literal (string-append (param "WORKTREE") "/.git")))
+
+;; Reads: no credentials, secrets, app/browser data or other agents' state.
+(deny file-read*
+  (subpath (string-append (param "HOME") "/.ssh"))
+  (subpath (string-append (param "HOME") "/.gnupg"))
+  (subpath (string-append (param "HOME") "/.password-store"))
+  (subpath (string-append (param "HOME") "/.aws"))
+  (subpath (string-append (param "HOME") "/.config"))
+  (subpath (string-append (param "HOME") "/.codex"))
+  (subpath (string-append (param "HOME") "/.claude"))
+  (literal (string-append (param "HOME") "/.claude.json"))
+  (subpath (string-append (param "HOME") "/.pi"))
+  (subpath (string-append (param "HOME") "/.hermes"))
+  (subpath (string-append (param "HOME") "/.gemini"))
+  (subpath (string-append (param "HOME") "/.docker"))
+  (subpath (string-append (param "HOME") "/.kube"))
+  (subpath (string-append (param "HOME") "/.local/state"))
+  (subpath (string-append (param "HOME") "/.local/share"))
+  (literal (string-append (param "HOME") "/.netrc"))
+  (literal (string-append (param "HOME") "/.npmrc"))
+  (literal (string-append (param "HOME") "/.git-credentials"))
+  (subpath (string-append (param "HOME") "/studio/personal/dotfiles-private"))
+  (subpath (string-append (param "HOME") "/Library")))
+;; Harmless parts of the denied trees, and the run's own dirs (a later rule wins).
+(allow file-read*
+  (subpath (string-append (param "HOME") "/Library/Caches"))
+  (subpath (string-append (param "HOME") "/.config/git"))
+  (subpath (string-append (param "HOME") "/.config/direnv"))
+  (subpath (string-append (param "HOME") "/.local/share/uv"))
+  (subpath (string-append (param "HOME") "/.local/share/nvim"))
+  (subpath (param "WORKTREE"))
+  (subpath (param "SBXTMP"))
+  (subpath (param "AGENTDIR")))
+
+;; Network: only the Qwen4 gateway (garage-hq's tunnel on localhost:18083). No internet, no other
+;; localhost services (rpa, CLIProxyAPI, Prometheus...), no unix sockets (hc, ssh-agent, podman).
+(deny network*)
+(allow network-outbound (remote ip "localhost:18083"))
+
+;; Processes: signal only its own sandbox; no app launching, AppleEvents, Keychain, privilege or
+;; remote-login tools.
+(deny signal)
+(allow signal (target same-sandbox))
+(deny appleevent-send)
+(deny mach-lookup
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.securityd.xpc"))
+(deny process-exec
+  (literal "/usr/bin/sudo") (literal "/usr/bin/su") (literal "/usr/bin/login")
+  (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/security")
+  (literal "/usr/bin/ssh") (literal "/usr/bin/scp") (literal "/usr/bin/sftp") (literal "/bin/launchctl"))
