@@ -553,7 +553,7 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
 - **Operating:** tell the claude-config session before stopping or starting
   any of these units (node5's `qimage@1`, `qimage@2` and `image-gateway`
   included), and right before every `llm-gateway` restart (every
-  session's Qwen4 work goes through it; a restart takes about a minute); the
+  session's Qwen4 work goes through it; a restart takes about 40 s); the
   GPUs on all four nodes are taken while they run.
   Nothing alerts when a worker is down (LiteLLM just cools it down); check
   each worker's `/health` on port 18084, or `journalctl --user -u
