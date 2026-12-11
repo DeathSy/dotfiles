@@ -390,7 +390,10 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   header file so it isn't on a command line:
   `printf 'Authorization: Bearer %s\n' "$(pass show workstation/qwen4-litellm-master-key)" > $H`
   (a `mktemp` file, mode 600, removed afterwards), then
-  `curl -s 127.0.0.1:18083/key/generate -H @$H -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b","qwen4-35b-a3b-raw","qwen-image-2.1"]}'`.
+  `curl -s 127.0.0.1:18083/key/generate -H @$H -H 'Content-Type: application/json' -d '{"key_alias":"<name>","models":["qwen4-35b-a3b","qwen4-35b-a3b-raw","qwen-image-2.1"]}'`
+  for a person (also add `qwen-image-2.1` to their user with `/user/update`,
+  and tell them it's for evaluation only, see "Image model (node5)"); leave
+  `qwen-image-2.1` out for app keys.
   Revoke with `/key/delete` and `{"keys":["sk-…"]}`; LiteLLM caches
   validated keys for up to 60 s, so restart `llm-gateway` when a revoked key
   must stop at once (that also drops every session pin). The
@@ -598,9 +601,10 @@ editing; `Qwen/Qwen-Image-2.1` at revision `d26bb61231c3`, ungated) for
 **evaluation only**: its Qwen Research License allows non-commercial research
 and evaluation, so no production, customer-facing or revenue use. Gateway
 model `qwen-image-2.1`. Since 2026-12-12 every person's key and user has it
-(the owner's choice; the monitoring key doesn't); a key or user without it in
-its models list gets 403. When granting it, update both the key and its user
-(`/key/update`, `/user/update`): a user's models list also limits its keys. Plan and spike
+(the owner's choice; the monitoring key doesn't); a key or user without it
+in its models list gets 403. When granting it, update both the key and its
+user (`/key/update`, `/user/update`): a user's models list also limits its
+keys. Plan and spike
 notes: `~/studio/.claude/plans/flux3-node5.md` on garage-hq (FLUX 3 Klein was
 the first choice, dropped because its weights need a Hugging Face login).
 
@@ -669,9 +673,11 @@ LiteLLM (node6) ──QIMAGE_INTERNAL_KEY──▶ image-gateway, node5 :18090 (
   `num_retries: 2`, right for four workers), restart `llm-gateway` (tell
   claude-config first), put the owner key's models list back from
   `~/studio/.claude/plans/owner-key-models.pre-qimage.json` on garage-hq, and
-  restore the colleagues' keys and users from
-  `~/studio/.claude/plans/colleague-models.pre-qimage.json` (models lists
-  before 2026-12-12; tokens are hashed).
+  remove `qwen-image-2.1` from each colleague's key and user (`/key/update`
+  takes the hashed token from `/key/list` as `key`, so no plaintext keys are
+  needed). `~/studio/.claude/plans/colleague-models.pre-qimage.json` has the
+  lists as they were before 2026-12-12; restoring it wholesale would undo
+  any model changes made since.
 
 ## Resuming agents in herdr after a reboot
 
