@@ -342,18 +342,21 @@ it up as a new hub instead):
 
 ## Local LLM (workstation cluster)
 
-Qwen4-35B-A3B in FP8 runs on four office workstations (nodes 3, 4, 5 and 6;
+Qwen4-35B-A3B in FP8 runs on three office workstations (nodes 3, 4 and 6;
 node6 is the `workstation` alias on Tailscale, the others are reached through
 garage-server's OpenVPN with its `node3`/`node4`/`node5` aliases and the
-`id_cluster` key). Each has 4× RTX 3090 without NVLink. Set up by hand on
+`id_cluster` key). Each has 4× RTX 3090 without NVLink. node5 ran a fourth
+Qwen4 worker until 2026-12-11 and now serves the image model Qwen-Image-2.1
+through the same gateway (see "Image model (node5)" below). Set up by hand on
 2026-12-09 (not managed by this repo); the plan is
 `~/studio/.claude/plans/qwen4-cluster.md` on garage-hq. Addresses are in the
 private notes, not here (public repo).
 
 ```
 client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
-                     └─▶ vLLM workers, port 18084 on nodes 3–6 (internal key),
-                         one pinned worker per conversation (session affinity)
+                     ├─▶ vLLM workers, port 18084 on nodes 3, 4, 6 (internal key),
+                     │   one pinned worker per conversation (session affinity)
+                     └─▶ image-gateway, node5 port 18090 (own key) ─▶ 2 vLLM-Omni replicas
 ```
 
 - **Clients** use `http://<node6>:18083/v1` (on garage-hq
@@ -408,8 +411,8 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   tested yet. One process (`--num_workers 1`): the session pins, rate limits
   and the key cache live in process memory and there's no Redis, so more
   processes would split them.
-- **Routing (in LiteLLM since 2026-12-09)**: the four workers are four
-  deployments of `qwen4-35b-a3b` (ids `qwen4-node3`…`qwen4-node6`; the serving
+- **Routing (in LiteLLM since 2026-12-09)**: the three workers are three
+  deployments of `qwen4-35b-a3b` (ids `qwen4-node3`, `qwen4-node4`, `qwen4-node6`; the serving
   one is in the `x-litellm-model-id` response header). `session_affinity`
   pins each conversation to one worker for 2 h (refreshed on use, scoped per
   key), so its prefix cache keeps hitting; a new conversation goes to a
@@ -425,11 +428,11 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `[A-Za-z0-9_-]`. Requests without one get no pin. A worker that answers
   5xx, times out, 401 or 429 is cooled down for 60 s after its first error
   and the request retried on up to 2 others (`allowed_fails: 0`,
-  `num_retries: 2`, so while all four are up one bad request can't cool them all); 404s never cool
+  `num_retries: 2`, so while all three are up one bad request can't cool them all); 404s never cool
   a worker (`allowed_fails_policy: NotFoundErrorAllowedFails: 1000`) and other
   4xx such as context-length 400s never do. A session pinned to a cooled
   worker re-pins to whichever worker answers its next turn
-  (`session_affinity_repin_on_failover`). With all four cooled, LiteLLM
+  (`session_affinity_repin_on_failover`). With all three cooled, LiteLLM
   answers 429 until a cooldown ends. Restarting `llm-gateway` drops every
   pin, so each active conversation recomputes its prefix once.
   `responses_api_deployment_check` rejects an unknown `previous_response_id`
@@ -470,7 +473,7 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   scripts (translation, i18n files, Japanese data); every key and user that
   has `qwen4-35b-a3b` also has it, so give new keys both. It sets
   `extra_body: {vllm_xargs: {script_filter: "off"}}` in its LiteLLM
-  deployments (ids `qwen4-node3-raw`…`qwen4-node6-raw`); a direct request to
+  deployments (ids `qwen4-node3-raw`, `qwen4-node4-raw`, `qwen4-node6-raw`); a direct request to
   a worker can send the same `vllm_xargs`. Rollback: `serve.sh.pre-langfilter`
   per worker, `config.yaml.pre-langfilter` and
   `models-acl.pre-langfilter.json` (the models lists before) on node6. Plan:
@@ -512,7 +515,7 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   on, starts at boot); a start
   takes 1.5–2 minutes, longer the first time while kernels compile. Triton
   needs `python3.12-dev` on the node.
-- **No firewall** (the owner's choice, 2026-12-09): on all four workers
+- **No firewall** (the owner's choice, 2026-12-09): on all three workers
   (node6's on its office-LAN address since 2026-12-10) every `/v1` route
   (render included) and `/inference` needs the internal key, but `/health`,
   `/version`, `/load`, `/metrics`, `/tokenize` and `/scale_elastic_ep` (which
@@ -542,7 +545,9 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   kernel 7.0.0-44 with NVIDIA 595.112, since Ubuntu's module for its previous
   kernel needed a driver no longer in the archive.
 - **Operating:** tell the claude-config session before stopping or starting
-  any of these units; the GPUs on all four nodes are taken while they run.
+  any of these units, and right before every `llm-gateway` restart (every
+  session's Qwen4 work goes through it; a restart takes about a minute); the
+  GPUs on all four nodes are taken while they run.
   Nothing alerts when a worker is down (LiteLLM just cools it down); check
   each worker's `/health` on port 18084, or `journalctl --user -u
   llm-gateway` for connection errors. Cache hit rate per worker:
@@ -578,6 +583,72 @@ On the hub (`dotfiles.ai.localLlm`, enabled in
 node6's loopback port 18083 to the same port here (log
 `~/Library/Logs/local-llm-tunnel.log`). While LiteLLM is down, requests
 through the tunnel get a reset or an empty reply.
+
+### Image model (node5)
+
+Since 2026-12-11 node5 serves **Qwen-Image-2.1** (text-to-image and image
+editing; `Qwen/Qwen-Image-2.1` at revision `d26bb61231c3`, ungated) for
+**evaluation only**: its Qwen Research License allows non-commercial research
+and evaluation, so no production, customer-facing or revenue use. Gateway
+model `qwen-image-2.1`, granted to the owner's key only (other keys get 403;
+grant it per key with `/key/update` only for evaluation use). Plan and spike
+notes: `~/studio/.claude/plans/flux3-node5.md` on garage-hq (FLUX 3 Klein was
+the first choice, dropped because its weights need a Hugging Face login).
+
+```
+LiteLLM (node6) ──QIMAGE_INTERNAL_KEY──▶ image-gateway, node5 :18090 (node6 + loopback only)
+                                          ├─▶ qimage@1: vLLM-Omni on GPUs 0,1, 127.0.0.1:18091
+                                          └─▶ qimage@2: vLLM-Omni on GPUs 2,3, 127.0.0.1:18092
+```
+
+- **Use:** OpenAI Images API through the gateway with your `sk-` key:
+  `POST /v1/images/generations` (JSON: `prompt`, `size` up to 1 MP with sides
+  ≤ 1536 and multiples of 16, default `1024x1024`, `n` ≤ 2, `seed`) and
+  `POST /v1/images/edits` (multipart: 1–3 `image` or `image[]` files, `prompt`,
+  `size` default the first image's size). Responses are `b64_json` only.
+  Measured: 1024² ≈ 43 s (40 steps), edits 50–60 s, two requests at once
+  (one per replica); more wait in a queue (503 after 180 s or when 12 are
+  waiting). 4 reference images or larger sizes run out of GPU memory on the
+  3090s; the gateway refuses them with 400 (an out-of-memory error from a
+  replica becomes 503, and the replica keeps serving).
+- **Replicas** (`~/qimage` on node5): vLLM 0.35.0 + torch 2.14.0+cu130 +
+  vLLM-Omni at main `c5805fe` in `~/qimage/.venv` (`lock.txt`), model in
+  `~/qimage/models/Qwen-Image-2.1@<sha>` (33 GB, every file checked against
+  Hugging Face's sha256/blob ids). `serve.sh <1|2>`: BF16 with
+  `--tensor-parallel-size 2 --text-encoder-tp-size 2` (about 19.7 GB idle,
+  22.6 GB peak per GPU). Without `--text-encoder-tp-size` the 17.5 GB text
+  encoder is copied to each GPU and loading runs out of memory; CPU offload
+  and FP8 text-encoder variants also failed on 24 GB cards (details in the
+  plan). Systemd user template `qimage@.service` (`HF_HUB_OFFLINE=1`,
+  `NCCL_SOCKET_IFNAME=lo`, `GLOO_SOCKET_IFNAME=lo`, `MASTER_ADDR=127.0.0.1`,
+  `VLLM_HOST_IP=127.0.0.1`; `ExecStartPost` waits for `/health`; a start takes
+  about a minute). The first start needs the internet once to cache the
+  `kernels-community/activation` hub kernel; it runs offline after that.
+- **image-gateway** (`~/qimage/image-gateway`, source in the local repo
+  `~/studio/workstation-cluster/flux3-gateway` on garage-hq, venv
+  `~/qimage/gw-venv`, unit `image-gateway`, env file `~/qimage/gateway.env`
+  mode 600): accepts only node6's office-LAN address and loopback, requires
+  the key (pass `workstation/qimage-internal-key`; also `QIMAGE_INTERNAL_KEY`
+  in node6's `gateway.env`), checks the key and the 50 MB body cap before
+  reading a request, sends the replicas 40 steps with CFG off, runs one job
+  per replica, and logs one line per request without prompts. `GET /health`
+  (no key) shows each replica. Deploy a new version: `git archive HEAD` into
+  `~/qimage/image-gateway`, `uv pip install --reinstall-package image-gateway
+  ./image-gateway` into `gw-venv`, restart the unit.
+- **LiteLLM entry:** `model: openai/qwen-image-2.1`, `api_base` node5:18090,
+  `num_retries: 0` (a queue 503 isn't retried for minutes), `timeout: 900`,
+  zero cost per image, id `qimage-node5`. `seed` passes through.
+- **Exposure:** vLLM-Omni's internal ports are on loopback, except one torch
+  key-value store port per replica that torch binds on all interfaces; with no
+  firewall it is reachable from the office LAN (it doesn't run code, but it
+  could disrupt the replica). A host firewall rule would close it.
+- **Rollback to a Qwen4 worker** (minutes): on node5 `systemctl --user disable
+  --now image-gateway qimage@1 qimage@2`, wait until `nvidia-smi` shows no
+  qimage processes, `systemctl --user enable --now vllm-qwen4` and wait for its
+  `/health` on 18084; on node6 restore `config.yaml.pre-flux3` (or remove the
+  `qimage-node5` entry from the current one), restart `llm-gateway` (tell
+  claude-config first) and put the owner key's models list back from
+  `~/studio/.claude/plans/owner-key-models.pre-qimage.json` on garage-hq.
 
 ## Resuming agents in herdr after a reboot
 
