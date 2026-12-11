@@ -6,11 +6,13 @@ Usage: token-usage-exporter [--cliproxy-url URL --keychain-service S --keychain-
 Reads incrementally from
   ~/.claude/projects/**/*.jsonl  (Claude Code: appended bytes, message.usage per reply, deduped by message.id)
   ~/.codex/sessions/**/*.jsonl   (Codex: appended bytes, token_count events, last_token_usage per turn)
+  ~/.pi/agent/sessions/**/*.jsonl and ~/.cache/pi-sandboxed/*/agent/sessions/**/*.jsonl
+                                 (pi: appended bytes, usage of assistant messages, usage entries, compactions, branch summaries)
   ~/.gemini/antigravity-cli/conversations/*.db  (agy: new gen_metadata rows, protobuf; see agy_generation)
 and re-reads Hermes' session_model_usage table each run (read-only, per-row counter deltas) from
   ~/.hermes/state.db and ~/.hermes/profiles/*/state.db
 keeping monotonic totals in the state file, written as
-  ai_tokens_total{client="claude-code|codex|agy|hermes",model,type="input|output|cache_read|cache_write"}  (counter)
+  ai_tokens_total{client="claude-code|codex|pi|agy|hermes",model,type="input|output|cache_read|cache_write"}  (counter)
 When --cliproxy-url is given, also drains CLIProxyAPI's /v0/management/usage-queue
 (batches of 500, up to 20 calls/run, Keychain auth, counts from token_breakdown) into
 state["proxy_totals"] and state["proxy_requests"], written as
@@ -19,8 +21,8 @@ state["proxy_totals"] and state["proxy_requests"], written as
   ai_proxy_up  (gauge: 1 on drain success, 0 on failure)
 Holds a non-blocking exclusive lock on <state>.lock for the whole run (exits 0 if busy).
 On the first run every log file starts at its end; later, a file born since the last scan is read
-from the start (skipping Claude records older than the file: resumed/forked sessions copy earlier
-messages), while an older file seen for the first time (e.g. after the 30-day prune) starts at its
+from the start (skipping Claude and pi records older than the file: resumed/forked sessions copy
+earlier messages), while an older file seen for the first time (e.g. after the 30-day prune) starts at its
 end. Each Hermes database baselines its current rows on first sight (adding nothing) so existing
 history or a newly created profile does not spike.
 """
@@ -31,6 +33,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -40,7 +43,12 @@ from datetime import datetime
 from pathlib import Path
 
 HOME = Path.home()
-SOURCES = {"claude-code": HOME / ".claude/projects", "codex": HOME / ".codex/sessions"}
+SOURCES = [  # (client, root, session dirs under root or None for root itself); logs are **/*.jsonl in them
+    ("claude-code", HOME / ".claude/projects", None),
+    ("codex", HOME / ".codex/sessions", None),
+    ("pi", HOME / ".pi/agent/sessions", None),
+    ("pi", HOME / ".cache/pi-sandboxed", "*/agent/sessions"),  # one agent dir per pi-sandboxed run
+]
 AGY_CONVERSATIONS = HOME / ".gemini/antigravity-cli/conversations"
 HERMES_DIR = HOME / ".hermes"
 HERMES_KINDS = ("input", "output", "cache_read", "cache_write")
@@ -58,6 +66,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def source_files(root, dirs):
+    if dirs is None:
+        yield from root.glob("**/*.jsonl")
+        return
+    real = os.path.realpath(root)
+    for d in root.glob(dirs):
+        # pi-sandboxed runs can write their agent dir: skip session dirs reached through a symlink.
+        if os.path.realpath(d) == os.path.join(real, os.path.relpath(d, root)):
+            yield from d.glob("**/*.jsonl")
 
 
 def record_time(rec):
@@ -90,6 +109,50 @@ def claude_usage(rec, seen, not_before=None):
         "output": usage.get("output_tokens"),
         "cache_read": usage.get("cache_read_input_tokens"),
         "cache_write": usage.get("cache_creation_input_tokens"),
+    }
+
+
+def pi_model(name):
+    # OpenRouter ids carry a vendor prefix (deepseek/deepseek-v4.1-flash).
+    return str(name or "unknown").rsplit("/", 1)[-1]
+
+
+def pi_usage(rec, ctx, not_before=None):
+    """Usage of a pi entry: assistant messages, `usage` entries (cache warming, extensions), and compaction /
+    branch summaries (no model of their own: the file's last assistant model). ctx keeps that model and the
+    session header's time, which replaces not_before when the file is read from the start: pi sets it when it
+    creates the file, and entries copied in by /fork keep their older timestamps."""
+    if not isinstance(rec, dict):
+        return None
+    kind = rec.get("type")
+    if kind == "session":
+        ctx.setdefault("start", record_time(rec))
+        return None
+    if not_before is not None:
+        t, start = record_time(rec), ctx.get("start")
+        if t is not None and t < (start if start is not None else not_before):
+            return None  # an entry copied in from an earlier session (fork)
+    if kind == "message":
+        msg = rec.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            return None
+        # responseModel names what openrouter/auto picked.
+        model = ctx["model"] = pi_model(msg.get("responseModel") or msg.get("model"))
+        usage = msg.get("usage")
+    elif kind == "usage":
+        model, usage = pi_model(rec.get("model")), rec.get("usage")
+    elif kind in ("compaction", "branch_summary"):
+        model, usage = ctx.get("model", "unknown"), rec.get("usage")
+    else:
+        return None
+    if not isinstance(usage, dict):
+        return None
+    # input excludes cache reads and writes; output includes reasoning.
+    return model, {
+        "input": usage.get("input"),
+        "output": usage.get("output"),
+        "cache_read": usage.get("cacheRead"),
+        "cache_write": usage.get("cacheWrite"),
     }
 
 
@@ -297,14 +360,16 @@ def scan(state):
     files, totals = state.setdefault("files", {}), state.setdefault("totals", {})
     first_run = "last_scan" not in state
     since = state.get("last_scan", 0) - 120
-    for provider, root in SOURCES.items():
+    for provider, root, dirs in SOURCES:
         if not root.is_dir():
             continue
-        for path in root.rglob("*.jsonl"):
+        for path in source_files(root, dirs):
             try:
-                st = path.stat()
+                st = path.lstat()
             except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue  # pi-sandboxed runs can write their agent dir: no FIFOs or symlinks
             key = str(path)
             entry = files.get(key)
             born = getattr(st, "st_birthtime", st.st_mtime)
@@ -318,7 +383,10 @@ def scan(state):
             if st.st_ino != entry.get("ino") or st.st_size < entry["offset"]:
                 entry.update(offset=0, ino=st.st_ino, seen=[], ctx={})  # replaced or truncated file
             try:
-                with path.open("rb") as fh:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        continue  # swapped since the lstat
                     fh.seek(entry["offset"])
                     data = fh.read()
             except OSError:
@@ -327,13 +395,19 @@ def scan(state):
             end = data.rfind(b"\n") + 1  # only complete lines; a half-written line waits for the next run
             seen, ctx = entry.setdefault("seen", []), entry.setdefault("ctx", {})
             for line in data[:end].splitlines():
-                if b'"usage"' not in line and b"token_count" not in line and b"turn_context" not in line:
+                if (b'"usage"' not in line and b"token_count" not in line and b"turn_context" not in line
+                        and b'"type":"session"' not in line):
                     continue
                 try:
                     rec = json.loads(line)
                 except ValueError:
                     continue
-                got = claude_usage(rec, seen, not_before) if provider == "claude-code" else codex_usage(rec, ctx)
+                if provider == "claude-code":
+                    got = claude_usage(rec, seen, not_before)
+                elif provider == "pi":
+                    got = pi_usage(rec, ctx, not_before)
+                else:
+                    got = codex_usage(rec, ctx)
                 if got is None:
                     continue
                 model, counts = got
@@ -451,7 +525,7 @@ def esc(v):
 
 
 def render(totals, proxy_totals=None, proxy_requests=None, proxy_up=None):
-    lines = ["# HELP ai_tokens_total Tokens used, counted from local Claude Code, Codex and agy session logs and Hermes' usage table.",
+    lines = ["# HELP ai_tokens_total Tokens used, counted from local Claude Code, Codex, pi and agy session logs and Hermes' usage table.",
              "# TYPE ai_tokens_total counter"]
     for k, n in sorted(totals.items()):
         provider, rest = k.split("|", 1)

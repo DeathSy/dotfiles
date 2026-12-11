@@ -66,13 +66,19 @@ runs every 60 s and counts tokens appended to `~/.claude/projects/**/*.jsonl`
 (Claude Code: `message.usage` per reply, deduplicated by `message.id`) and
 `~/.codex/sessions/**/*.jsonl` (Codex: `last_token_usage` of each
 `token_count` event, repeats with an unchanged `total_token_usage` skipped,
-model from `turn_context`) since its last run, using a byte offset per file in
+model from `turn_context`) and pi's sessions in `~/.pi/agent/sessions/**/*.jsonl`
+plus each pi-sandboxed run's `~/.cache/pi-sandboxed/*/agent/sessions/**/*.jsonl`
+(pi, so Qwen4 and DeepSeek: `usage` of assistant messages, `usage` entries such
+as cache warming, and compaction/branch summaries, which take the file's last
+assistant model; model is the last path segment, e.g. `deepseek-v4.1-flash`;
+regular files only, since a pi-sandboxed run can write its agent dir; a file read
+from the start skips entries older than its session header, which `/fork` copies) since its last run, using a byte offset per file in
 `~/.local/state/token-usage-exporter/state.json`. It writes the running totals
-as `ai_tokens_total{client="claude-code|codex|agy|hermes",model,type="input|output|cache_read|cache_write"}`
+as `ai_tokens_total{client="claude-code|codex|pi|agy|hermes",model,type="input|output|cache_read|cache_write"}`
 (a counter; graph it with `increase()`) to `ai_tokens.prom` in the textfile
 directory. On the first run every file starts at its end; later, files born
-since the last scan are read from the start, skipping Claude records older than
-the file (resumed and forked sessions copy earlier messages with the same ids).
+since the last scan are read from the start, skipping Claude and pi records older
+than the file (resumed and forked sessions copy earlier messages with the same ids).
 agy (Antigravity) generations come from new `gen_metadata` rows in
 `~/.gemini/antigravity-cli/conversations/*.db` (read-only SQLite, last row per
 database kept in the state); their usage block was inferred from agy 1.5.14
