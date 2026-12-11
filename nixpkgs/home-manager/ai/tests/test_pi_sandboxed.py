@@ -141,6 +141,33 @@ class SandboxVectors(Base):
         self.blocked("defaults write pisbx.test.probe k v")
         self.assertFalse(os.path.exists(os.path.join(HOME, "Library/Preferences/pisbx.test.probe.plist")))
 
+    def test_shared_temp_and_other_ttys_unreadable(self):
+        fd, path = tempfile.mkstemp(prefix="pisbx-other-", dir="/private/tmp")
+        os.write(fd, b"other session's file")
+        os.close(fd)
+        try:
+            self.blocked(f'cat "{path}"')
+        finally:
+            os.unlink(path)
+        host_tmp = os.path.realpath(tempfile.gettempdir())  # the user's /private/var/folders/../T
+        fd, path = tempfile.mkstemp(prefix="pisbx-other-", dir=host_tmp)
+        os.close(fd)
+        try:
+            self.blocked(f'cat "{path}"')
+        finally:
+            os.unlink(path)
+
+    def test_no_links_or_clones(self):
+        self.blocked("echo x > a1 && ln a1 a2")
+        self.blocked("echo x > b1 && cp -c b1 b2")
+
+    def test_dns_and_background_transfer_blocked(self):
+        code = ("import ctypes as c,os,sys;q=c.CDLL(None).sandbox_check;"
+                "q.argtypes=[c.c_int,c.c_char_p,c.c_int];"
+                "sys.exit(0 if all(q(os.getpid(),b'mach-lookup',2,n) for n in "
+                "(b'com.apple.dnssd.service',b'com.apple.nsurlsessiond')) else 1)")
+        self.allowed(f'/usr/bin/python3 -I -c "{code}"')
+
     def test_clipboard_blocked(self):
         self.blocked("echo pisbx | pbcopy")
         self.blocked("pbpaste")
@@ -263,6 +290,17 @@ class MainRepoValidation(unittest.TestCase):
         with self.assertRaises(self.m.Fail):
             self.m.worktree_root(wt)
 
+    def test_gitdir_must_be_a_worktree_of_its_repo(self):
+        wt = self.worktree_of(os.path.join(self.tmp, "proj2"))
+        real = self.m.git
+        def fake(cwd, *args):
+            if args == ("rev-parse", "--git-common-dir"):
+                return os.path.join(self.tmp, "elsewhere", ".git")
+            return real(cwd, *args)
+        self.m.git = fake
+        with self.assertRaises(self.m.Fail):
+            self.m.worktree_root(wt)
+
     def test_ordinary_repo_ok(self):
         wt = self.worktree_of(os.path.join(self.tmp, "proj"))
         top, main = self.m.worktree_root(wt)
@@ -274,7 +312,7 @@ class PiMode(Base):
     """pi mode with a fake `pi` on PATH: gets the defaults, a readable models.json, and the key is gone after."""
 
     def test_fake_pi(self):
-        bindir = os.path.join(self.tmp, "bin")
+        bindir = os.path.join(self.wt, "fakebin")  # shared temp dirs are unreadable inside
         os.makedirs(bindir, exist_ok=True)
         log = os.path.join(self.wt, "pi-args.json")
         fake = os.path.join(bindir, "pi")

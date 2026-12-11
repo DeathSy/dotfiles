@@ -29,6 +29,9 @@ PI_MODELS = os.path.join(HOME, ".pi", "agent", "models.json")
 DEFAULT_MODEL = "workstation/qwen4-35b-a3b"
 DEFAULT_TOOLS = "read,edit,write,grep,find,ls,bash"
 KEEP_DAYS = 7
+# Host-side commands (git, the key resolver) get this PATH, not the caller's.
+TRUSTED_PATH = f"/etc/profiles/per-user/{os.environ.get('USER', '')}/bin:/run/current-system/sw/bin:/opt/homebrew/bin:/usr/bin:/bin"
+GIT = shutil.which("git", path=TRUSTED_PATH) or "/usr/bin/git"
 # Trees the worktree must not be inside: the sandbox re-allows reading the worktree, which would
 # otherwise reopen these.
 PROTECTED = [".ssh", ".gnupg", ".password-store", ".aws", ".config", ".codex", ".claude", ".pi",
@@ -43,8 +46,9 @@ class Fail(Exception):
 
 def git(cwd, *args):
     # Runs outside the sandbox on a tree the model may have touched: no fsmonitor, no hooks.
-    r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
-                        "-C", cwd, *args], capture_output=True, text=True)
+    r = subprocess.run([GIT, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                        "-C", cwd, *args], capture_output=True, text=True,
+                       env=dict(os.environ, PATH=TRUSTED_PATH))
     if r.returncode != 0:
         raise Fail("not inside a git worktree (run pi-sandboxed from the task's worktree)")
     return r.stdout.strip()
@@ -62,6 +66,8 @@ def worktree_root(cwd):
     common = os.path.realpath(os.path.join(cwd, git(cwd, "rev-parse", "--git-common-dir")))
     if gitdir == common:
         raise Fail(f"{top} is a main checkout, not a linked worktree (git worktree add <path> -b <branch>)")
+    if os.path.dirname(gitdir) != os.path.join(common, "worktrees"):
+        raise Fail(f"{top}: its git dir isn't one of its repo's worktrees")
     # The worktree git itself registered (<common>/worktrees/<id>/gitdir -> <worktree>/.git) must be
     # the toplevel: core.worktree in a planted config could otherwise widen the sandbox.
     try:
@@ -70,7 +76,7 @@ def worktree_root(cwd):
     except OSError:
         raise Fail("can't read the worktree's registration in its git dir")
     if registered != top or subprocess.run(
-            ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd,
+            [GIT, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", cwd,
              "config", "--get", "core.worktree"], capture_output=True).returncode == 0:
         raise Fail(f"{top} isn't the worktree git registered (core.worktree is set?)")
     if inside(gitdir, top) or inside(common, top):
@@ -90,7 +96,8 @@ def worktree_root(cwd):
 def resolve_key(value):
     """pi's apiKey: a literal, or "!<shell command>" (run here, outside the sandbox)."""
     if isinstance(value, str) and value.startswith("!"):
-        r = subprocess.run(value[1:], shell=True, capture_output=True, text=True, timeout=30)
+        r = subprocess.run(value[1:], shell=True, capture_output=True, text=True, timeout=30, cwd=HOME,
+                           env=dict(os.environ, PATH=TRUSTED_PATH))
         lines = r.stdout.splitlines()
         if r.returncode != 0 or not lines or not lines[0].strip():
             raise Fail("couldn't resolve the workstation gateway key (pass show ...)")
@@ -171,6 +178,26 @@ def main(argv):
             raise Fail("--run needs a command")
 
     top, main_repo = worktree_root(os.getcwd())
+    # Interactive pi needs the terminal's foreground group, so with any terminal attached the child
+    # stays in our group (Ctrl-C reaches both; reading /dev/tty from a background group would stop
+    # it). Non-interactive runs get their own group, killed whole afterwards so no sandboxed
+    # background process keeps editing the worktree. A child that calls setsid() escapes the
+    # reaping: see the docs.
+    own_group = not any(os.isatty(fd) for fd in (0, 1, 2))
+    holder = {"pending": []}
+
+    def forward(signum, _frame):
+        c = holder.get("child")
+        if c is None:
+            holder["pending"].append(signum)
+        elif c.poll() is None and (own_group or signum != signal.SIGINT):
+            c.send_signal(signum)  # a tty's Ctrl-C already reached the child itself
+
+    # Handlers before the key exists, so a TERM/HUP can't strand it. A Python handler (not SIG_IGN)
+    # for SIGINT: an ignored signal would stay ignored in the child after exec.
+    for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(s, forward)
+
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     prune()
     run_dir = os.path.join(STATE, time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3))
@@ -192,27 +219,12 @@ def main(argv):
             "PI_SKIP_VERSION_CHECK": "1", "PI_SANDBOXED": "1",
         }
         tty = next((os.ttyname(fd) for fd in (0, 1, 2) if os.isatty(fd)), "/dev/null")
-        sb = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"TTY={os.path.realpath(tty)}", "-D", f"HOME={HOME}", "-D", f"WORKTREE={top}", "-D", f"MAINREPO={main_repo}",
-              "-D", f"SBXTMP={tmp_dir}", "-D", f"AGENTDIR={agent_dir}", *cmd]
-        # Interactive pi needs the terminal's foreground group, so it shares ours (Ctrl-C reaches
-        # both). Non-interactive runs get their own group, killed whole afterwards so no sandboxed
-        # background process keeps editing the worktree after the run.
-        # With any terminal attached the child stays in our group (else reading /dev/tty would
-        # stop it with SIGTTIN). Reaping can't catch a child that calls setsid(): see the docs.
-        own_group = not any(os.isatty(fd) for fd in (0, 1, 2))
-        holder = {"pending": []}
-
-        def forward(signum, _frame):
-            c = holder.get("child")
-            if c is None:
-                holder["pending"].append(signum)
-            elif c.poll() is None:
-                c.send_signal(signum)
-
-        for s in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(s, forward)
-        signal.signal(signal.SIGINT, forward if own_group else signal.SIG_IGN)
-        child = holder["child"] = subprocess.Popen(sb, env=env, start_new_session=False,
+        sb = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"HOME={HOME}", "-D", f"WORKTREE={top}",
+              "-D", f"MAINREPO={main_repo}", "-D", f"SBXTMP={tmp_dir}", "-D", f"AGENTDIR={agent_dir}",
+              "-D", f"TTY={os.path.realpath(tty)}", *cmd]
+        if holder["pending"]:
+            return 128 + holder["pending"][0]
+        child = holder["child"] = subprocess.Popen(sb, env=env,
                                                    preexec_fn=os.setpgrp if own_group else None)
         for signum in holder["pending"]:
             child.send_signal(signum)

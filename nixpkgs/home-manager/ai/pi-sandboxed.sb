@@ -26,14 +26,21 @@
 ;; No typing into the terminal (TIOCSTI): queued input would run in the user's shell after the run.
 (deny file-ioctl (ioctl-command #x80017472))
 
-;; ── Reads under HOME: nothing by default (names stay visible, contents don't) ...
-(deny file-read-data file-read-xattr (subpath (param "HOME")))
+;; ── Reads under HOME, in shared temp dirs (other sessions' files, Claude's tool output), on
+;; external volumes and other terminals: nothing by default (names stay visible, contents don't) ...
+(deny file-read-data file-read-xattr
+  (subpath (param "HOME"))
+  (subpath "/private/tmp")
+  (subpath "/private/var/folders")
+  (subpath "/Volumes")
+  (regex #"^/dev/ttys[0-9]+$"))
 ;; ... except the task's own trees and the toolchains and caches builds need.
 (allow file-read-data file-read-xattr
   (subpath (param "WORKTREE"))
   (subpath (param "MAINREPO"))
   (subpath (param "SBXTMP"))
   (subpath (param "AGENTDIR"))
+  (literal (param "TTY"))
   (literal (string-append (param "HOME") "/.gitconfig"))
   (subpath (string-append (param "HOME") "/.config/git"))
   (subpath (string-append (param "HOME") "/.local/bin"))
@@ -109,6 +116,8 @@
 (deny signal)
 (allow signal (target same-sandbox))
 (deny appleevent-send)
+;; No hard links or clones (a link to a file it can't read would carry that file into the worktree).
+(deny file-link file-clone)
 ;; No synthetic keyboard/mouse events (they would act with the terminal app's grants).
 (deny hid-control)
 ;; Preferences go through cfprefsd, around the file rules: no reading or writing app defaults
@@ -120,7 +129,10 @@
   (global-name "com.apple.coreservices.launchservicesd")
   (global-name "com.apple.SecurityServer")
   (global-name "com.apple.securityd.xpc")
-  (global-name-regex #"^com\.apple\.pasteboard"))
+  (global-name-regex #"^com\.apple\.pasteboard")
+  ;; DNS and background URL transfers go through daemons, around the network rules.
+  (global-name "com.apple.dnssd.service")
+  (global-name-regex #"^com\.apple\.nsurlsessiond"))
 (deny process-exec
   (literal "/usr/bin/sudo") (literal "/usr/bin/su") (literal "/usr/bin/login")
   (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/security")
