@@ -908,5 +908,318 @@ class CliTests(unittest.TestCase):
         self.assertIn("gave up after 5 tries", err)
 
 
+def nt_space(sid, name, terms, *, tabs_prefix="tb"):
+    """A space for --new-tab tests: one tab per terminal address (or one empty tab if none)."""
+    addrs = terms if isinstance(terms, (list, tuple)) else [terms]
+    if addrs and addrs[0]:
+        root = row(addrs[0], [blk(f"p_{a}", a) for a in addrs])
+        tabs = [{"id": addrs[0], "name": "", "root": root}]
+    else:
+        tabs = [{"id": "tb_empty", "name": "", "root": row("tb_empty", [blk("p_x", "tzz")])}]
+    return {"id": sid, "name": name, "folder": "/tmp", "tabs": tabs}
+
+
+class NewTabTests(unittest.TestCase):
+    def run_cli(self, argv, *, env=None, run_hc=None, get_term=None, rpc=None, clock=None, sleep=None):
+        out, err = io.StringIO(), io.StringIO()
+        t = [0.0]
+        rc = hw.main(
+            argv,
+            env={} if env is None else env,
+            run_hc=run_hc or (lambda a: (0, '{"address":"t8c"}\n', "")),
+            get_term=get_term or (lambda a: None),
+            rpc=rpc or (lambda m, p: {}),
+            clock=clock or (lambda: t[0]),
+            sleep=sleep or (lambda dt: t.__setitem__(0, t[0] + dt)),
+            out=out,
+            err=err,
+        )
+        return rc, out.getvalue(), err.getvalue()
+
+    def stateful_rpc(self, doc, *, version=1, conflict_first=0, sets=None):
+        state = {"version": version, "value": doc}
+        conf = [conflict_first]
+        def fake_rpc(method, params):
+            if method == "doc.get":
+                return copy.deepcopy(state)
+            if sets is not None:
+                sets.append((params["version"], params["value"]))
+            if conf[0] > 0:
+                conf[0] -= 1
+                raise hw.DocConflict("doc.set: conflict")
+            state["version"] += 1
+            state["value"] = params["value"]
+            return {}
+        return fake_rpc, state
+
+    def test_named_space_chosen_over_where_label_match(self):
+        terms = {"tlate": {"state": "live", "labels": {"where": "work / 1"}}}
+        doc = make_doc(
+            row("tb1", [blk("p1", "tlate")]),
+            space_id="sp_named",
+            extra_spaces=[nt_space("sp_other", "", ["tother"])],
+        )
+        doc["spaces"][0]["name"] = "work"
+        seen_run, rpc_calls = [], []
+        fake, _ = self.stateful_rpc(doc)
+        def rpc(method, params):
+            rpc_calls.append(method)
+            return fake(method, params)
+        rc, out, err = self.run_cli(
+            ["--new-tab", "work", "--", "codex"],
+            run_hc=lambda a: (seen_run.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            get_term=terms.get,
+            rpc=rpc,
+        )
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("--label=herdr.space=sp_named", seen_run[0])
+
+    def test_where_label_match_with_live_terminal_and_non_live_ignored(self):
+        terms = {
+            "tdead": {"state": "exited", "labels": {"where": "saas / 2"}},
+            "tlive": {"state": "live", "labels": {"where": "saas / 1"}},
+            "tnowhere": None,
+        }
+        doc = make_doc(
+            row("tb1", [blk("p1", "tdead"), blk("p2", "tnowhere")]),
+            space_id="sp_blank",
+            extra_spaces=[nt_space("sp_live", "", ["tlive"])],
+        )
+        doc["spaces"][0]["name"] = ""
+        seen_run = []
+        fake, _ = self.stateful_rpc(doc)
+        rc, out, err = self.run_cli(
+            ["--new-tab", "saas", "--", "codex"],
+            run_hc=lambda a: (seen_run.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            get_term=terms.get,
+            rpc=fake,
+        )
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn("--label=herdr.space=sp_live", seen_run[0])
+
+    def test_no_space_fails_2_with_known_list_and_never_starts(self):
+        terms = {
+            "tlive": {"state": "live", "labels": {"where": "zeta / 1"}},
+            "talpha": {"state": "live", "labels": {"where": "alpha / 3"}},
+            "tdup": {"state": "live", "labels": {"where": "alpha / 4"}},
+        }
+        doc = make_doc(row("tb1", [blk("p1", "tlive"), blk("p2", "talpha"), blk("p3", "tdup")]))
+        doc["spaces"][0]["name"] = ""
+        called = []
+        rc, out, err = self.run_cli(
+            ["--new-tab", "nope", "--", "codex"],
+            run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            get_term=terms.get,
+            rpc=lambda m, p: {"version": 1, "value": doc},
+        )
+        self.assertEqual((rc, out, called), (2, "", []))
+        self.assertEqual(err, "hc-worker: no Herdr space for project nope; known: alpha,zeta\n")
+
+    def test_run_hc_args_have_no_parent_labels_required_flags_and_keep_order(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = ""
+        seen_run, rpc_calls = [], []
+        fake, _ = self.stateful_rpc(doc)
+        def rpc(method, params):
+            rpc_calls.append(method)
+            return fake(method, params)
+        raw_out = '{"address":"t8c","state":"live"}\n'
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--bg", "--name", "w9", "--cwd", "/tmp", "--", "codex", "--full"],
+            run_hc=lambda a: (seen_run.append(a), (0, raw_out, ""))[1],
+            get_term=terms.get,
+            rpc=rpc,
+        )
+        self.assertEqual((rc, out, err), (0, raw_out, ""))
+        args = seen_run[0]
+        tab_label = next(x for x in args if x.startswith("--label=herdr.tab="))
+        self.assertEqual(args[:4], ["--json", "--no-notify", "--no-parent", "--label=herdr.space=sp1"])
+        self.assertEqual(args[4], tab_label)
+        self.assertEqual(args[5:], ["--bg", "--name", "w9", "--cwd", "/tmp", "--", "codex", "--full"])
+        self.assertRegex(tab_label, r"^--label=herdr\.tab=tb[0-9a-f]{32}$")
+        self.assertEqual(rpc_calls, ["doc.get", "doc.get", "doc.set"])  # no polling in this mode
+
+    def test_doc_gets_exactly_one_new_tab_and_default_names(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        base_tab = {"id": "tb1", "name": "", "root": row("tb1", [blk("p1", "told")])}
+
+        def run_with(argv):
+            doc = make_doc(copy.deepcopy(base_tab["root"]))
+            doc["spaces"][0]["name"] = ""
+            seen_run = []
+            fake, state = self.stateful_rpc(doc)
+            rc, out, err = self.run_cli(
+                argv,
+                run_hc=lambda a: (seen_run.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+                get_term=terms.get,
+                rpc=fake,
+            )
+            self.assertEqual((rc, err), (0, ""))
+            tabs = state["value"]["spaces"][0]["tabs"]
+            self.assertEqual(len(tabs), 2)
+            self.assertEqual(tabs[0], base_tab)
+            new = tabs[1]
+            self.assertEqual(state["value"]["spaces"][0]["id"], "sp1")
+            self.assertEqual(state["value"]["spaces"][0]["folder"], "/tmp")
+            self.assertRegex(new["id"], r"^tb[0-9a-f]{32}$")
+            self.assertEqual(new["root"], {"type": "row", "id": new["id"], "children": [
+                {"type": "block", "id": new["root"]["children"][0]["id"], "content": {"terminal": "t8c"}},
+            ]})
+            self.assertRegex(new["root"]["children"][0]["id"], r"^pd[0-9a-f]{32}$")
+            self.assertNotEqual(new["id"], new["root"]["children"][0]["id"])
+            return new["name"]
+
+        self.assertEqual(run_with(["--new-tab", "proj", "--", "codex"]), "proj")
+        self.assertEqual(run_with(["--new-tab", "proj", "--name", "w9", "--", "codex"]), "w9")
+        self.assertEqual(run_with(["--new-tab", "proj", "--tab-name", "tab9", "--name", "w9",
+                                   "--", "codex"]), "tab9")
+
+    def test_doc_set_carries_read_version_and_conflict_retries(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = ""
+        gets, sets = [], []
+        state = {"version": 7, "value": doc}
+        def fake_rpc(method, params):
+            if method == "doc.get":
+                gets.append(state["version"])
+                return copy.deepcopy(state)
+            sets.append((params["version"], params["value"]))
+            if len(sets) == 1:
+                state["version"] = 8  # someone else wrote first
+                raise hw.DocConflict("doc.set: conflict")
+            state["version"] += 1
+            state["value"] = params["value"]
+            return {}
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=fake_rpc,
+        )
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual([v for v, _ in sets], [7, 8])  # second try used the reread version
+        self.assertEqual(gets, [7, 7, 8])  # resolve, then edit_doc's read, then the retry's reread
+        tabs = state["value"]["spaces"][0]["tabs"]
+        self.assertEqual(len(tabs), 2)  # retry did not duplicate the tab
+
+    def test_no_duplicate_when_address_already_in_a_tab(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        doc["spaces"][0]["tabs"].append({"id": "tb2", "name": "other", "root": row("tb2", [blk("p2", "t8c")])})
+        sets = []
+        fake, state = self.stateful_rpc(doc, sets=sets)
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=fake,
+        )
+        self.assertEqual((rc, out, err), (0, '{"address":"t8c"}\n', ""))
+        self.assertEqual(sets, [])
+        self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 2)
+
+    def test_hc_run_failure_or_no_address_means_no_doc_set(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        for run_hc, want_rc in ((lambda a: (1, '{"error":"nope"}\n', "hc failed\n"), 1),
+                                (lambda a: (0, "not json\n", ""), 0)):
+            sets = []
+            with self.subTest(rc=want_rc):
+                fake, state = self.stateful_rpc(doc, sets=sets)
+                rc, out, err = self.run_cli(
+                    ["--new-tab", "proj", "--", "codex"],
+                    run_hc=run_hc,
+                    get_term=terms.get,
+                    rpc=fake,
+                )
+                self.assertEqual((rc, sets), (want_rc, []))
+                self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 1)
+        # a signal exit still means 128+n and no doc.set
+        sets = []
+        fake, _ = self.stateful_rpc(doc, sets=sets)
+        rc, _, _ = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (-15, "", ""),
+            get_term=terms.get,
+            rpc=fake,
+        )
+        self.assertEqual((rc, sets), (143, []))
+
+    def test_bad_inputs_return_2(self):
+        cases = [
+            (["--new-tab", "bad name", "--", "codex"], "bad name has a space"),
+            (["--new-tab", "x" * 81, "--", "codex"], "too long"),
+            (["--new-tab"], "no project"),
+            (["--new-tab", "proj"], "no --"),
+            (["--new-tab", "proj", "--"], "empty command"),
+            (["--new-tab", "proj", "--parent", "t1", "--", "codex"], "--parent refused"),
+            (["--new-tab", "proj", "--label=herdr.tab=tbx", "--", "codex"], "herdr label refused"),
+            (["--new-tab", "proj", "--tab-name", "bad name", "--", "codex"], "bad tab name"),
+            (["--new-tab", "proj", "--name", "bad name", "--", "codex"], "bad --name value"),
+        ]
+        for argv, why in cases:
+            called, rpc_calls = [], []
+            with self.subTest(why=why):
+                rc, out, err = self.run_cli(
+                    argv,
+                    run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+                    rpc=lambda m, p: (rpc_calls.append(m), {})[1],
+                )
+                self.assertEqual((rc, out, called, rpc_calls), (2, "", [], []))
+
+    def test_odd_or_missing_doc_returns_1_without_starting(self):
+        called = []
+        for value in (None, {"bad": 1}):
+            with self.subTest(value=value):
+                rc, out, err = self.run_cli(
+                    ["--new-tab", "proj", "--", "codex"],
+                    run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+                    rpc=lambda m, p: {"version": 1} if value is None else {"version": 1, "value": value},
+                )
+                self.assertEqual((rc, out, called), (1, "", []))
+                self.assertTrue(err.startswith("hc-worker: "))
+
+    def test_works_without_hc_terminal_id(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        fake, state = self.stateful_rpc(doc)
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            env={},
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=fake,
+        )
+        self.assertEqual((rc, out, err), (0, '{"address":"t8c"}\n', ""))
+        self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 2)
+
+    def test_space_disappearing_before_edit_is_reported(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        gets, sets = [], []
+        def fake_rpc(method, params):
+            if method == "doc.get":
+                gets.append(1)
+                # first get resolves the space; edit_doc's re-read finds it gone
+                return {"version": 1, "value": copy.deepcopy(doc if len(gets) == 1 else {"spaces": []})}
+            sets.append(params)
+            return {}
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=fake_rpc,
+        )
+        self.assertEqual((rc, out), (0, '{"address":"t8c"}\n'))
+        self.assertEqual(sets, [])
+        self.assertEqual(err, "hc-worker: the space disappeared; tab not added\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

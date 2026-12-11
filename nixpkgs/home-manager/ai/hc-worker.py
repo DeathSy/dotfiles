@@ -10,7 +10,9 @@ RPC_KINDS = {"conflict", "invalid_params", "machine_unknown", "unavailable",
              "needs_update", "internal", "not_found"}
 RESERVED_LABELS, REQUIRED_FLAGS = {"herdr.space", "herdr.tab"}, ("--bg", "--json", "--no-notify")
 VALUE_OPTS, REFUSED_OPTS = {"--name", "--cwd", "--timeout"}, {"--parent", "--no-parent", "--on"}
-USAGE = f"usage: {PROG} [hc run options...] -- <program> [args...]\n       {PROG} --tidy\n       {PROG} --help\n"
+USAGE = (f"usage: {PROG} [hc run options...] -- <program> [args...]\n"
+         f"       {PROG} --new-tab <project> [--tab-name <name>] [hc run options...] -- <program> [args...]\n"
+         f"       {PROG} --tidy\n       {PROG} --help\n")
 
 class Fail(Exception): pass
 class DocConflict(Fail): pass
@@ -309,6 +311,107 @@ def tidy_tab(space_id, tab_id, caller, *, caller_info=None, rpc=doc_call, get_te
         (err or sys.stderr).write(f"{PROG}: tab left unchanged (missing tab, unexpected tree, or foreign terminal)\n")
     return True
 
+def find_project_space(project, value, get_term):
+    """Return the space id for `project` (name match first, else a live terminal whose where-label
+    matches), or (None, sorted known where-names) if there is no such space."""
+    for sp in value["spaces"]:
+        if sp.get("name") == project:
+            return sp["id"]
+    cache, known = {}, set()
+    for sp in value["spaces"]:
+        for tb in sp["tabs"]:
+            for b in blocks(tb["root"]):
+                addr = b["content"]["terminal"]
+                if not isinstance(addr, str) or not re.fullmatch(r"t[0-9a-z]+", addr):
+                    continue
+                if addr not in cache:
+                    cache[addr] = get_term(addr)
+                info = cache[addr]
+                if not isinstance(info, dict) or info.get("state") != "live":
+                    continue
+                labels = info.get("labels")
+                where = labels.get("where") if isinstance(labels, dict) else None
+                if not isinstance(where, str):
+                    continue
+                name = where.split(" / ", 1)[0]
+                known.add(name)
+                if name == project:
+                    return sp["id"]
+    return None, sorted(known)
+
+def run_new_tab(project, argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
+                clock=time.monotonic, out=None, err=None):
+    """`--new-tab <project>`: start a session that outlives the caller as its own tab in the
+    project's Herdr space. Returns the exit code (hc run's)."""
+    out, err = (sys.stdout if out is None else out), (sys.stderr if err is None else err)
+    if len(argv) < 2 or not ID_RE.fullmatch(argv[1]):
+        err.write(USAGE); return 2
+    project, rest = argv[1], argv[2:]
+    tab_name = None
+    if rest[:1] == ["--tab-name"]:
+        if len(rest) < 2:
+            err.write(USAGE); return 2
+        tab_name, rest = rest[1], rest[2:]
+    if "--" not in rest:
+        err.write(USAGE); return 2
+    sep = rest.index("--")
+    opts, cmd = rest[:sep], rest[sep + 1:]
+    if not cmd:
+        err.write(USAGE); return 2
+    try:
+        missing = parse_options(opts)
+    except ValueError as e:
+        err.write(f"{PROG}: {e}\n"); return 2
+    if tab_name is None:
+        tab_name = next((opts[i + 1] for i, o in enumerate(opts)
+                         if o == "--name" and i + 1 < len(opts)), project)
+    if not ID_RE.fullmatch(tab_name):
+        err.write(f"{PROG}: bad tab name\n"); return 2
+    try:
+        cur = rpc("doc.get", {"name": APP_DOC})
+    except Fail as e:
+        err.write(f"{PROG}: {e}\n"); return 1
+    value = cur.get("value")
+    if value is None or not doc_shape_ok(value):
+        err.write(f"{PROG}: the Herdr app document has an unexpected shape\n"); return 1
+    found = find_project_space(project, value, get_term)
+    if not isinstance(found, str):
+        err.write(f"{PROG}: no Herdr space for project {project}; known: {','.join(found[1])}\n"); return 2
+    space_id = found
+    tab, block = "tb" + secrets.token_hex(16), "pd" + secrets.token_hex(16)
+    rc, stdout, stderr = run_hc([*missing, "--no-parent",
+                                 f"--label=herdr.space={space_id}", f"--label=herdr.tab={tab}",
+                                 *opts, "--", *cmd])
+    if rc < 0:
+        rc = 128 + (-rc)
+    out.write(stdout); out.flush()
+    if stderr:
+        err.write(stderr)
+    addr = parse_address(stdout) if rc == 0 else None
+    if rc != 0 or not addr:
+        return rc
+    space_gone = [False]
+    def change(v):
+        sp = next((sp for sp in v["spaces"] if sp["id"] == space_id), None)
+        if sp is None:
+            space_gone[0] = True
+            return None
+        if any(b["content"]["terminal"] == addr
+               for s in v["spaces"] for other in s["tabs"] for b in blocks(other["root"])):
+            return None  # already shown somewhere (an earlier write landed)
+        sp["tabs"].append({"id": tab, "name": tab_name,
+                           "root": {"type": "row", "id": tab,
+                                    "children": [{"type": "block", "id": block,
+                                                  "content": {"terminal": addr}}]}})
+        return v
+    try:
+        edit_doc(change, rpc=rpc, deadline=clock() + TIDY_BUDGET, clock=clock)
+    except Fail as e:
+        err.write(f"{PROG}: {e}\n")
+    if space_gone[0]:
+        err.write(f"{PROG}: the space disappeared; tab not added\n")
+    return rc
+
 def read_caller_tab(caller, get_term):
     info = get_term(caller)
     return (info, *tab_labels(info)) if info is not None else (None, None, None)
@@ -322,6 +425,9 @@ def main(argv=None, *, env=None, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
         err.write(USAGE); return 2
     if argv in (["--help"], ["-h"]):
         out.write(USAGE); return 0
+    if argv[0] == "--new-tab":
+        return run_new_tab(argv[1] if len(argv) > 1 else None, argv,
+                           run_hc=run_hc, get_term=get_term, rpc=rpc, clock=clock, out=out, err=err)
     caller = (env.get("HC_TERMINAL_ID") or "").strip()
     if argv[0] == "--tidy":
         if len(argv) != 1:
