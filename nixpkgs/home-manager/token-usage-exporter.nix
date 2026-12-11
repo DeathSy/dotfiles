@@ -1,4 +1,4 @@
-# garage-hq only (where Claude Code, Codex, agy, Hermes and CLIProxyAPI run):
+# garage-hq only (where Claude Code, Codex, pi, agy, Hermes and CLIProxyAPI run):
 # every 60 s counts tokens from local session logs / SQLite state and drains
 # CLIProxyAPI's per-request usage queue (using the management key synced into
 # Keychain by ai-usage-exporter.nix), writing ai_tokens_total and
