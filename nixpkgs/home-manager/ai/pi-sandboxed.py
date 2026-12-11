@@ -191,7 +191,8 @@ def main(argv):
             "SHELL": "/bin/bash", "TMPDIR": tmp_dir, "GIT_OPTIONAL_LOCKS": "0",
             "PI_SKIP_VERSION_CHECK": "1", "PI_SANDBOXED": "1",
         }
-        sb = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"HOME={HOME}", "-D", f"WORKTREE={top}", "-D", f"MAINREPO={main_repo}",
+        tty = next((os.ttyname(fd) for fd in (0, 1, 2) if os.isatty(fd)), "/dev/null")
+        sb = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"TTY={os.path.realpath(tty)}", "-D", f"HOME={HOME}", "-D", f"WORKTREE={top}", "-D", f"MAINREPO={main_repo}",
               "-D", f"SBXTMP={tmp_dir}", "-D", f"AGENTDIR={agent_dir}", *cmd]
         # Interactive pi needs the terminal's foreground group, so it shares ours (Ctrl-C reaches
         # both). Non-interactive runs get their own group, killed whole afterwards so no sandboxed

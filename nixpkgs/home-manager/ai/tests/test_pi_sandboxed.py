@@ -109,8 +109,32 @@ class SandboxVectors(Base):
         self.blocked("mkdir -p x/.GIT")
         self.blocked("mkdir -p y && echo 'gitdir: /tmp/e' > y/.git")
 
-    def test_git_in_tmpdir_allowed(self):
-        self.allowed('git init -q "$TMPDIR/r"')
+    def test_no_git_in_tmpdir_either(self):
+        """A repo built in TMPDIR could be moved into the worktree (no .git in the moved path)."""
+        self.blocked('git init -q "$TMPDIR/r"')
+        self.blocked('mkdir -p "$TMPDIR/r/.git"')
+
+    def test_no_terminal_injection(self):
+        """TIOCSTI on the controlling terminal would queue input for the user's shell."""
+        import pty
+        import termios
+        master, slave = pty.openpty()
+
+        def ctty():
+            os.setsid()
+            import fcntl
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        code = ("import fcntl,termios,struct;"
+                "fcntl.ioctl(0,termios.TIOCGWINSZ,struct.pack('HHHH',0,0,0,0));"
+                "fcntl.ioctl(0,termios.TIOCSTI,b'x')")
+        p = subprocess.Popen(["/usr/bin/python3", "-I", WRAPPER, f"--profile={PROFILE}", "--run", "--",
+                              "/usr/bin/python3", "-c", code], cwd=self.wt, stdin=slave, stdout=slave,
+                             stderr=slave, preexec_fn=ctty)
+        os.close(slave)
+        rc = p.wait(timeout=60)
+        os.close(master)
+        self.assertNotEqual(rc, 0, "TIOCSTI was allowed")
 
     def test_preferences_blocked(self):
         self.blocked("defaults read com.apple.Terminal")

@@ -5,6 +5,7 @@
 ;;   MAINREPO  that worktree's main checkout (read only: shared node_modules, history)
 ;;   SBXTMP    a private temp dir for this run (TMPDIR)
 ;;   AGENTDIR  pi's agent dir for this run (models.json with the gateway key, sessions)
+;;   TTY       the run's own terminal device (/dev/ttysN), or /dev/null without one
 ;; Base: allow, then deny. Later rules win among rules for the same operation, but a specific
 ;; operation (file-read-data) beats a wildcard (file-read*) whatever the order: so the read rules
 ;; below all name the same operations explicitly.
@@ -16,12 +17,14 @@
   (subpath (param "WORKTREE"))
   (subpath (param "SBXTMP"))
   (subpath (param "AGENTDIR"))
-  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$")
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal (param "TTY"))
   (literal "/dev/dtracehelper"))
-;; No `.git` path component anywhere (any case: APFS is case-insensitive). A nested repo or a
-;; redirected `.git` file could run hooks / fsmonitor commands later, outside the sandbox, when the
-;; main session runs git in this worktree.
-(deny file-write* (require-all (subpath (param "WORKTREE")) (regex #"/\.[gG][iI][tT](/|$)")))
+;; No `.git` path component anywhere it can write (any case: APFS is case-insensitive), the temp
+;; dir included: a repo built there could be moved into the worktree. A nested repo or a redirected
+;; `.git` file could run hooks / fsmonitor commands later, outside, when the main session runs git.
+(deny file-write* (regex #"/\.[gG][iI][tT](/|$)"))
+;; No typing into the terminal (TIOCSTI): queued input would run in the user's shell after the run.
+(deny file-ioctl (ioctl-command #x80017472))
 
 ;; ── Reads under HOME: nothing by default (names stay visible, contents don't) ...
 (deny file-read-data file-read-xattr (subpath (param "HOME")))
