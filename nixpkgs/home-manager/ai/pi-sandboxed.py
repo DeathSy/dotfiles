@@ -5,8 +5,9 @@ Usage (from inside a linked git worktree):
                                           --model workstation/qwen4-35b-a3b unless given
   pi-sandboxed --run -- <command> [args]  any command in the same sandbox (checks, tests)
 
-The sandbox (pi-sandboxed.sb) lets it write only the worktree, read no credentials, reach only the
-Qwen4 gateway on localhost:18083, and signal only its own processes. pi gets a per-run agent dir
+The sandbox (pi-sandboxed.sb) lets it write only the worktree (never a `.git` path), read under
+HOME only the worktree, its main checkout and toolchains (never credentials), reach only the Qwen4
+gateway on localhost:18083, and signal only its own processes; no clipboard, Keychain or app launch. pi gets a per-run agent dir
 holding just the `workstation` provider with the gateway key resolved here, outside the sandbox
 (inside, `pass` is unreadable). That key is readable by the sandboxed shell for the run and is
 deleted afterwards. Runs live in ~/.cache/pi-sandboxed/<run>; older than 7 days are pruned.
@@ -41,26 +42,46 @@ class Fail(Exception):
 
 
 def git(cwd, *args):
-    r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True)
+    # Runs outside the sandbox on a tree the model may have touched: no fsmonitor, no hooks.
+    r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                        "-C", cwd, *args], capture_output=True, text=True)
     if r.returncode != 0:
         raise Fail("not inside a git worktree (run pi-sandboxed from the task's worktree)")
     return r.stdout.strip()
 
 
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 def worktree_root(cwd):
-    """The linked worktree containing cwd; refuses a main checkout and protected locations."""
+    """(worktree, main repo) for the linked worktree containing cwd. Refuses a main checkout, a
+    worktree moved by core.worktree, nested repos and anything over HOME or a protected tree."""
     top = os.path.realpath(git(cwd, "rev-parse", "--show-toplevel"))
     gitdir = os.path.realpath(git(cwd, "rev-parse", "--absolute-git-dir"))
     common = os.path.realpath(os.path.join(cwd, git(cwd, "rev-parse", "--git-common-dir")))
     if gitdir == common:
         raise Fail(f"{top} is a main checkout, not a linked worktree (git worktree add <path> -b <branch>)")
-    if top in ("/", HOME) or not top.startswith("/"):
+    # The worktree git itself registered (<common>/worktrees/<id>/gitdir -> <worktree>/.git) must be
+    # the toplevel: core.worktree in a planted config could otherwise widen the sandbox.
+    try:
+        with open(os.path.join(gitdir, "gitdir")) as f:
+            registered = os.path.dirname(os.path.realpath(f.read().strip()))
+    except OSError:
+        raise Fail("can't read the worktree's registration in its git dir")
+    if registered != top or subprocess.run(
+            ["git", "-C", cwd, "config", "--get", "core.worktree"], capture_output=True).returncode == 0:
+        raise Fail(f"{top} isn't the worktree git registered (core.worktree is set?)")
+    if inside(gitdir, top) or inside(common, top):
+        raise Fail(f"{top} contains its own git dir (a repo nested in another task's tree?)")
+    if not top.startswith("/") or inside(HOME, top):
         raise Fail(f"refusing worktree {top}")
     for p in PROTECTED:
         prot = os.path.join(HOME, p)
-        if top == prot or top.startswith(prot + os.sep):
-            raise Fail(f"refusing a worktree inside ~/{p}")
-    return top
+        if inside(top, prot) or inside(prot, top):
+            raise Fail(f"refusing a worktree at or around ~/{p}")
+    main_repo = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+    return top, main_repo
 
 
 def resolve_key(value):
@@ -91,7 +112,9 @@ def write_models(agent_dir):
 
 
 def prune():
-    cutoff = time.time() - KEEP_DAYS * 86400
+    """Drop runs older than KEEP_DAYS, and gateway keys a killed run left behind (older than a day)."""
+    now = time.time()
+    cutoff = now - KEEP_DAYS * 86400
     try:
         entries = os.listdir(STATE)
     except OSError:
@@ -102,6 +125,10 @@ def prune():
             st = os.lstat(p)
             if stat.S_ISDIR(st.st_mode) and st.st_mtime < cutoff:
                 shutil.rmtree(p, ignore_errors=True)
+                continue
+            key = os.path.join(p, "agent", "models.json")
+            if os.lstat(key).st_mtime < now - 86400:
+                os.unlink(key)
         except OSError:
             pass
 
@@ -110,14 +137,11 @@ def pi_command(args):
     for a in args:
         if a.split("=", 1)[0] in REFUSED_PI_OPTS:
             raise Fail(f"{a.split('=', 1)[0]} is set by pi-sandboxed")
-    model = None
-    for i, a in enumerate(args):
-        if a == "--model" and i + 1 < len(args):
-            model = args[i + 1]
-        elif a.startswith("--model="):
-            model = a.split("=", 1)[1]
-    if model is not None and not model.startswith("workstation/"):
+    models = [args[i + 1] for i, a in enumerate(args) if a == "--model" and i + 1 < len(args)]
+    models += [a.split("=", 1)[1] for a in args if a.startswith("--model=")]
+    if any(not m.startswith("workstation/") for m in models):
         raise Fail("only workstation/* models work in the sandbox (it reaches only the Qwen4 gateway)")
+    model = models[-1] if models else None
     pi = shutil.which("pi") or "/opt/homebrew/bin/pi"
     extra = []
     if model is None:
@@ -143,7 +167,7 @@ def main(argv):
         if not args:
             raise Fail("--run needs a command")
 
-    top = worktree_root(os.getcwd())
+    top, main_repo = worktree_root(os.getcwd())
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     prune()
     run_dir = os.path.join(STATE, time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3))
@@ -164,12 +188,30 @@ def main(argv):
             "SHELL": "/bin/bash", "TMPDIR": tmp_dir, "GIT_OPTIONAL_LOCKS": "0",
             "PI_SKIP_VERSION_CHECK": "1", "PI_SANDBOXED": "1",
         }
-        sb = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"HOME={HOME}", "-D", f"WORKTREE={top}",
+        sb = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"HOME={HOME}", "-D", f"WORKTREE={top}", "-D", f"MAINREPO={main_repo}",
               "-D", f"SBXTMP={tmp_dir}", "-D", f"AGENTDIR={agent_dir}", *cmd]
-        child = subprocess.Popen(sb, env=env)
-        signal.signal(signal.SIGTERM, lambda *_: child.send_signal(signal.SIGTERM))
-        signal.signal(signal.SIGINT, signal.SIG_IGN)  # the terminal's Ctrl-C reaches the child too
+        # Interactive pi needs the terminal's foreground group, so it shares ours (Ctrl-C reaches
+        # both). Non-interactive runs get their own group, killed whole afterwards so no sandboxed
+        # background process keeps editing the worktree after the run.
+        own_group = not os.isatty(0)
+        holder = {}
+
+        def forward(signum, _frame):
+            c = holder.get("child")
+            if c is not None and c.poll() is None:
+                c.send_signal(signum)
+
+        for s in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, forward)
+        signal.signal(signal.SIGINT, forward if own_group else signal.SIG_IGN)
+        child = holder["child"] = subprocess.Popen(sb, env=env, start_new_session=False,
+                                                   preexec_fn=os.setpgrp if own_group else None)
         rc = child.wait()
+        if own_group:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                pass
         return 128 - rc if rc < 0 else rc
     finally:
         if models:

@@ -91,7 +91,27 @@ class SandboxVectors(Base):
             self.blocked(f'cat "{HOME}/.claude.json"')
 
     def test_code_and_tools_readable(self):
-        self.allowed(f'ls "{self.repo}" && git --version && /usr/bin/python3 -c 1')
+        self.allowed(f'cat "{self.repo}/a.txt" && git --version && /usr/bin/python3 -c 1')
+        nvm = os.path.join(HOME, ".nvm")
+        if os.path.isdir(nvm):
+            self.allowed('node -e "require(\'fs\').readFileSync(\'a.txt\')"')
+
+    def test_home_is_dark_by_default(self):
+        for p in [".zsh_history", "Documents", "Desktop", ".cache/gh", ".cache/claude", ".cli-proxy-api",
+                  "studio/personal/dotfiles/CLAUDE.md", "Library/Caches", ".cache/pi-sandboxed"]:
+            if os.path.exists(os.path.join(HOME, p)):
+                full = os.path.join(HOME, p)
+                self.blocked(f'ls "{full}"' if os.path.isdir(full) else f'cat "{full}"')
+
+    def test_no_nested_git(self):
+        self.blocked("git init -q vendor/lib")
+        self.assertFalse(os.path.exists(os.path.join(self.wt, "vendor/lib/.git")))
+        self.blocked("mkdir -p x/.GIT")
+        self.blocked("mkdir -p y && echo 'gitdir: /tmp/e' > y/.git")
+
+    def test_clipboard_blocked(self):
+        self.blocked("echo pisbx | pbcopy")
+        self.blocked("pbpaste")
 
     def test_keychain_and_launch_tools_blocked(self):
         self.blocked("security find-generic-password -s github.com")
@@ -141,6 +161,23 @@ class SandboxVectors(Base):
 
 
 class WrapperRefusals(Base):
+    def test_core_worktree_refused(self):
+        """A planted linked worktree whose config widens core.worktree to a parent is refused."""
+        p = os.path.join(self.tmp, "p")
+        main, lw = os.path.join(p, "main"), os.path.join(p, "lw")
+        g = ["git", "-c", "user.email=t@t", "-c", "user.name=t"]
+        subprocess.run(["git", "init", "-q", main], check=True)
+        subprocess.run(g + ["-C", main, "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+        subprocess.run(g + ["-C", main, "worktree", "add", "-q", lw, "-b", "w"], check=True)
+        subprocess.run(["git", "-C", main, "config", "extensions.worktreeConfig", "true"], check=True)
+        subprocess.run(["git", "-C", lw, "config", "--worktree", "core.worktree", p], check=True)
+        r = self.wrapper("--run", "--", "/usr/bin/true", cwd=lw)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_home_or_parent_refused(self):
+        r = self.wrapper("--run", "--", "/usr/bin/true", cwd=HOME)
+        self.assertEqual(r.returncode, 2)
+
     def test_main_checkout_refused(self):
         r = self.wrapper("--run", "--", "/usr/bin/true", cwd=self.repo)
         self.assertEqual(r.returncode, 2)

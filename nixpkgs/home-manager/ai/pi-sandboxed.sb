@@ -2,13 +2,15 @@
 ;; pi-sandboxed: macOS sandbox for pi (Qwen4) with a shell. Parameters (absolute, realpath'd):
 ;;   HOME      the user's home
 ;;   WORKTREE  the task's linked git worktree (the only project files it may change)
+;;   MAINREPO  that worktree's main checkout (read only: shared node_modules, history)
 ;;   SBXTMP    a private temp dir for this run (TMPDIR)
 ;;   AGENTDIR  pi's agent dir for this run (models.json with the gateway key, sessions)
-;; Everything not denied below is allowed: reading code, toolchains (node, python, git), running
-;; processes inside the sandbox. Children inherit the sandbox.
+;; Base: allow, then deny. Later rules win among rules for the same operation, but a specific
+;; operation (file-read-data) beats a wildcard (file-read*) whatever the order: so the read rules
+;; below all name the same operations explicitly.
 (allow default)
 
-;; Writes: only the worktree, the run's temp dir and pi's agent dir.
+;; ── Writes: only the worktree, the run's temp dir and pi's agent dir.
 (deny file-write*)
 (allow file-write*
   (subpath (param "WORKTREE"))
@@ -16,57 +18,76 @@
   (subpath (param "AGENTDIR"))
   (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (regex #"^/dev/ttys[0-9]+$")
   (literal "/dev/dtracehelper"))
-;; The worktree's `.git` file says where its git dir is; redirecting it could plant hooks that run
-;; outside the sandbox later. Git metadata itself (the common dir) isn't writable at all.
-(deny file-write* (literal (string-append (param "WORKTREE") "/.git")))
+;; No `.git` path component anywhere (any case: APFS is case-insensitive). A nested repo or a
+;; redirected `.git` file could run hooks / fsmonitor commands later, outside the sandbox, when the
+;; main session runs git in this worktree.
+(deny file-write* (regex #"/\.[gG][iI][tT](/|$)"))
 
-;; Reads: no credentials, secrets, app/browser data or other agents' state.
-(deny file-read*
+;; ── Reads under HOME: nothing by default (names stay visible, contents don't) ...
+(deny file-read-data file-read-xattr (subpath (param "HOME")))
+;; ... except the task's own trees and the toolchains and caches builds need.
+(allow file-read-data file-read-xattr
+  (subpath (param "WORKTREE"))
+  (subpath (param "MAINREPO"))
+  (subpath (param "SBXTMP"))
+  (subpath (param "AGENTDIR"))
+  (literal (string-append (param "HOME") "/.gitconfig"))
+  (subpath (string-append (param "HOME") "/.config/git"))
+  (subpath (string-append (param "HOME") "/.local/bin"))
+  (subpath (string-append (param "HOME") "/.nvm"))
+  (subpath (string-append (param "HOME") "/.npm"))
+  (subpath (string-append (param "HOME") "/.yarn"))
+  (subpath (string-append (param "HOME") "/.bun"))
+  (subpath (string-append (param "HOME") "/.volta"))
+  (subpath (string-append (param "HOME") "/.deno"))
+  (subpath (string-append (param "HOME") "/.cargo"))
+  (subpath (string-append (param "HOME") "/.rustup"))
+  (subpath (string-append (param "HOME") "/.pyenv"))
+  (subpath (string-append (param "HOME") "/go"))
+  (subpath (string-append (param "HOME") "/.cache/node"))
+  (subpath (string-append (param "HOME") "/.cache/uv"))
+  (subpath (string-append (param "HOME") "/.cache/puppeteer"))
+  (subpath (string-append (param "HOME") "/.cache/pkg"))
+  (subpath (string-append (param "HOME") "/.local/share/uv"))
+  (subpath (string-append (param "HOME") "/.local/share/pnpm"))
+  (subpath (string-append (param "HOME") "/Library/pnpm"))
+  (subpath (string-append (param "HOME") "/Library/Caches/Yarn"))
+  (subpath (string-append (param "HOME") "/Library/Caches/ms-playwright")))
+;; Credentials stay unreadable even if a tree above reopened them (metadata too).
+(deny file-read-data file-read-xattr file-read-metadata
   (subpath (string-append (param "HOME") "/.ssh"))
   (subpath (string-append (param "HOME") "/.gnupg"))
   (subpath (string-append (param "HOME") "/.password-store"))
   (subpath (string-append (param "HOME") "/.aws"))
-  (subpath (string-append (param "HOME") "/.config"))
+  (subpath (string-append (param "HOME") "/.config/gh"))
+  (subpath (string-append (param "HOME") "/.config/gws"))
   (subpath (string-append (param "HOME") "/.codex"))
   (subpath (string-append (param "HOME") "/.claude"))
   (literal (string-append (param "HOME") "/.claude.json"))
   (subpath (string-append (param "HOME") "/.pi"))
   (subpath (string-append (param "HOME") "/.hermes"))
-  (subpath (string-append (param "HOME") "/.gemini"))
-  (subpath (string-append (param "HOME") "/.docker"))
-  (subpath (string-append (param "HOME") "/.kube"))
-  (subpath (string-append (param "HOME") "/.local/state"))
-  (subpath (string-append (param "HOME") "/.local/share"))
-  (literal (string-append (param "HOME") "/.netrc"))
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (literal (string-append (param "HOME") "/.npm/_auth"))
   (literal (string-append (param "HOME") "/.npmrc"))
-  (literal (string-append (param "HOME") "/.git-credentials"))
-  (subpath (string-append (param "HOME") "/studio/personal/dotfiles-private"))
-  (subpath (string-append (param "HOME") "/Library")))
-;; Harmless parts of the denied trees, and the run's own dirs (a later rule wins).
-(allow file-read*
-  (subpath (string-append (param "HOME") "/Library/Caches"))
-  (subpath (string-append (param "HOME") "/.config/git"))
-  (subpath (string-append (param "HOME") "/.config/direnv"))
-  (subpath (string-append (param "HOME") "/.local/share/uv"))
-  (subpath (string-append (param "HOME") "/.local/share/nvim"))
-  (subpath (param "WORKTREE"))
-  (subpath (param "SBXTMP"))
-  (subpath (param "AGENTDIR")))
+  (literal (string-append (param "HOME") "/.netrc"))
+  (literal (string-append (param "HOME") "/.git-credentials")))
 
-;; Network: only the Qwen4 gateway (garage-hq's tunnel on localhost:18083). No internet, no other
-;; localhost services (rpa, CLIProxyAPI, Prometheus...), no unix sockets (hc, ssh-agent, podman).
+;; ── Network: only TCP to the Qwen4 gateway (garage-hq's tunnel on localhost:18083). No internet,
+;; no other localhost services (rpa, CLIProxyAPI, Prometheus...), no unix sockets (hc, ssh-agent,
+;; podman).
 (deny network*)
-(allow network-outbound (remote ip "localhost:18083"))
+(allow network-outbound (remote tcp "localhost:18083"))
 
-;; Processes: signal only its own sandbox; no app launching, AppleEvents, Keychain, privilege or
-;; remote-login tools.
+;; ── Processes and services: signal only its own sandbox; no app launching, AppleEvents, Keychain,
+;; clipboard, privilege or remote-login tools.
 (deny signal)
 (allow signal (target same-sandbox))
 (deny appleevent-send)
 (deny mach-lookup
   (global-name "com.apple.coreservices.launchservicesd")
   (global-name "com.apple.SecurityServer")
-  (global-name "com.apple.securityd.xpc"))
+  (global-name "com.apple.securityd.xpc")
+  (global-name-regex #"^com\.apple\.pasteboard"))
 (deny process-exec
   (literal "/usr/bin/sudo") (literal "/usr/bin/su") (literal "/usr/bin/login")
   (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/security")
