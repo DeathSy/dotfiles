@@ -43,11 +43,11 @@ from datetime import datetime
 from pathlib import Path
 
 HOME = Path.home()
-SOURCES = [  # (client, root, glob)
-    ("claude-code", HOME / ".claude/projects", "**/*.jsonl"),
-    ("codex", HOME / ".codex/sessions", "**/*.jsonl"),
-    ("pi", HOME / ".pi/agent/sessions", "**/*.jsonl"),
-    ("pi", HOME / ".cache/pi-sandboxed", "*/agent/sessions/**/*.jsonl"),  # one agent dir per pi-sandboxed run
+SOURCES = [  # (client, root, session dirs under root or None for root itself); logs are **/*.jsonl in them
+    ("claude-code", HOME / ".claude/projects", None),
+    ("codex", HOME / ".codex/sessions", None),
+    ("pi", HOME / ".pi/agent/sessions", None),
+    ("pi", HOME / ".cache/pi-sandboxed", "*/agent/sessions"),  # one agent dir per pi-sandboxed run
 ]
 AGY_CONVERSATIONS = HOME / ".gemini/antigravity-cli/conversations"
 HERMES_DIR = HOME / ".hermes"
@@ -66,6 +66,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 HTTP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+
+def source_files(root, dirs):
+    if dirs is None:
+        yield from root.glob("**/*.jsonl")
+        return
+    real = os.path.realpath(root)
+    for d in root.glob(dirs):
+        # pi-sandboxed runs can write their agent dir: skip session dirs reached through a symlink.
+        if os.path.realpath(d) == os.path.join(real, os.path.relpath(d, root)):
+            yield from d.glob("**/*.jsonl")
 
 
 def record_time(rec):
@@ -349,10 +360,10 @@ def scan(state):
     files, totals = state.setdefault("files", {}), state.setdefault("totals", {})
     first_run = "last_scan" not in state
     since = state.get("last_scan", 0) - 120
-    for provider, root, pattern in SOURCES:
+    for provider, root, dirs in SOURCES:
         if not root.is_dir():
             continue
-        for path in root.glob(pattern):
+        for path in source_files(root, dirs):
             try:
                 st = path.lstat()
             except OSError:
