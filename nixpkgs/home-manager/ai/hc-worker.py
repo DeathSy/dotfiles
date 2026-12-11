@@ -434,8 +434,8 @@ def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call, label_hc=
         err.write(f"{PROG}: the Herdr app document has an unexpected shape\n"); return 1
     try:
         found = find_project_space(project, value, get_term, deadline=deadline, clock=clock)
-    except Fail as e:
-        err.write(f"{PROG}: {e}\n"); return 1
+    except Fail:
+        err.write(f"{PROG}: out of time looking up the project's space; nothing started\n"); return 1
     if not isinstance(found, str):
         err.write(f"{PROG}: no Herdr space for project {project}; known: {','.join(found[1])}\n"); return 2
     space_id = found
@@ -476,7 +476,7 @@ def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call, label_hc=
                   f"(close it: hc kill {addr} && hc rm {addr})\n")
     added = False
     try:
-        edit_doc(change, rpc=rpc, deadline=deadline, clock=clock)
+        edit_doc(change, rpc=rpc, deadline=clock() + TIDY_BUDGET, clock=clock)  # its own budget once started
         added = True
     except Fail as e:
         no_tab_note(str(e))
@@ -494,7 +494,7 @@ def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call, label_hc=
     if lrc != 0:
         lines = (lerr or "").splitlines()
         err.write(f"{PROG}: couldn't label {addr} ({lines[0] if lines else 'exit ' + str(lrc)}); "
-                  f"its tab may stay empty\n")
+                  f"its tab may stay empty (close it: hc kill {addr} && hc rm {addr})\n")
     try:
         v2 = rpc("doc.get", {"name": APP_DOC}).get("value")
     except Fail:

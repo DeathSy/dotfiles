@@ -1524,7 +1524,7 @@ class NewTabTests(unittest.TestCase):
             clock=lambda: t[0],
         )
         self.assertEqual((rc, out, called), (1, "", []))
-        self.assertEqual(err, "hc-worker: out of time for the Herdr app document\n")
+        self.assertEqual(err, "hc-worker: out of time looking up the project's space; nothing started\n")
 
     def test_dropped_tab_after_doc_set_reports_running_without_a_tab(self):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
@@ -1565,7 +1565,8 @@ class NewTabTests(unittest.TestCase):
             label_hc=lambda a, s, tb: (1, "boom: no such terminal\nsecond line\n"),
         )
         self.assertEqual(rc, 0)
-        self.assertEqual(err, "hc-worker: couldn't label t8c (boom: no such terminal); its tab may stay empty\n")
+        self.assertEqual(err, "hc-worker: couldn't label t8c (boom: no such terminal); its tab may stay empty "
+                              "(close it: hc kill t8c && hc rm t8c)\n")
         self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 2)  # the tab was still added
 
     def test_conflicts_on_every_try_print_the_no_tab_note(self):
