@@ -920,7 +920,8 @@ def nt_space(sid, name, terms, *, tabs_prefix="tb"):
 
 
 class NewTabTests(unittest.TestCase):
-    def run_cli(self, argv, *, env=None, run_hc=None, get_term=None, rpc=None, clock=None, sleep=None):
+    def run_cli(self, argv, *, env=None, run_hc=None, get_term=None, rpc=None, clock=None, sleep=None,
+                label_hc=None):
         out, err = io.StringIO(), io.StringIO()
         t = [0.0]
         rc = hw.main(
@@ -929,6 +930,7 @@ class NewTabTests(unittest.TestCase):
             run_hc=run_hc or (lambda a: (0, '{"address":"t8c"}\n', "")),
             get_term=get_term or (lambda a: None),
             rpc=rpc or (lambda m, p: {}),
+            label_hc=label_hc or (lambda a, s, tb: (0, "")),
             clock=clock or (lambda: t[0]),
             sleep=sleep or (lambda dt: t.__setitem__(0, t[0] + dt)),
             out=out,
@@ -969,14 +971,16 @@ class NewTabTests(unittest.TestCase):
         def rpc(method, params):
             rpc_calls.append(method)
             return fake(method, params)
+        labels = []
         rc, out, err = self.run_cli(
             ["--new-tab", "work", "--", "codex"],
             run_hc=lambda a: (seen_run.append(a), (0, '{"address":"t8c"}\n', ""))[1],
             get_term=terms.get,
             rpc=rpc,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
         )
         self.assertEqual((rc, err), (0, ""))
-        self.assertIn("--label=herdr.space=sp_named", seen_run[0])
+        self.assertEqual([s for _, s, _ in labels], ["sp_named"])
 
     def test_where_label_match_with_live_terminal_and_non_live_ignored(self):
         terms = {
@@ -990,16 +994,17 @@ class NewTabTests(unittest.TestCase):
             extra_spaces=[nt_space("sp_live", "", ["tlive"])],
         )
         doc["spaces"][0]["name"] = ""
-        seen_run = []
+        labels = []
         fake, _ = self.stateful_rpc(doc)
         rc, out, err = self.run_cli(
             ["--new-tab", "saas", "--", "codex"],
-            run_hc=lambda a: (seen_run.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
             get_term=terms.get,
             rpc=fake,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
         )
         self.assertEqual((rc, err), (0, ""))
-        self.assertIn("--label=herdr.space=sp_live", seen_run[0])
+        self.assertEqual([s for _, s, _ in labels], ["sp_live"])
 
     def test_no_space_fails_2_with_known_list_and_never_starts(self):
         terms = {
@@ -1019,30 +1024,57 @@ class NewTabTests(unittest.TestCase):
         self.assertEqual((rc, out, called), (2, "", []))
         self.assertEqual(err, "hc-worker: no Herdr space for project nope; known: alpha,zeta\n")
 
-    def test_run_hc_args_have_no_parent_labels_required_flags_and_keep_order(self):
+    def test_run_hc_args_contain_no_herdr_labels(self):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
         doc = make_doc(row("tb1", [blk("p1", "told")]))
         doc["spaces"][0]["name"] = ""
         seen_run, rpc_calls = [], []
-        fake, _ = self.stateful_rpc(doc)
+        fake, state = self.stateful_rpc(doc)
         def rpc(method, params):
             rpc_calls.append(method)
             return fake(method, params)
+        labels = []
         raw_out = '{"address":"t8c","state":"live"}\n'
         rc, out, err = self.run_cli(
             ["--new-tab", "proj", "--bg", "--name", "w9", "--cwd", "/tmp", "--", "codex", "--full"],
             run_hc=lambda a: (seen_run.append(a), (0, raw_out, ""))[1],
             get_term=terms.get,
             rpc=rpc,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
         )
         self.assertEqual((rc, out, err), (0, raw_out, ""))
         args = seen_run[0]
-        tab_label = next(x for x in args if x.startswith("--label=herdr.tab="))
-        self.assertEqual(args[:4], ["--json", "--no-notify", "--no-parent", "--label=herdr.space=sp1"])
-        self.assertEqual(args[4], tab_label)
-        self.assertEqual(args[5:], ["--bg", "--name", "w9", "--cwd", "/tmp", "--", "codex", "--full"])
-        self.assertRegex(tab_label, r"^--label=herdr\.tab=tb[0-9a-f]{32}$")
-        self.assertEqual(rpc_calls, ["doc.get", "doc.get", "doc.set"])  # no polling in this mode
+        self.assertEqual(args, ["--json", "--no-notify", "--no-parent", "--bg", "--name", "w9",
+                                "--cwd", "/tmp", "--", "codex", "--full"])
+        self.assertFalse(any("herdr." in a for a in args))
+        self.assertEqual(rpc_calls, ["doc.get", "doc.get", "doc.set", "doc.get"])  # resolve, edit, confirm
+        new_tab = state["value"]["spaces"][0]["tabs"][1]["id"]
+        self.assertEqual(labels, [("t8c", "sp1", new_tab)])
+
+    def test_label_hc_runs_once_after_doc_set_with_the_new_tab_id(self):
+        events = []
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        fake, state = self.stateful_rpc(doc)
+        def rpc(method, params):
+            events.append(method)
+            return fake(method, params)
+        def label(addr, space, tab):
+            events.append(("label", addr, space, tab))
+            return (0, "")
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=rpc,
+            label_hc=label,
+        )
+        self.assertEqual((rc, err), (0, ""))
+        labelled = [e for e in events if isinstance(e, tuple)]
+        self.assertEqual(len(labelled), 1)
+        self.assertEqual(labelled[0][1:], ("t8c", "sp1", state["value"]["spaces"][0]["tabs"][1]["id"]))
+        self.assertGreater(events.index(labelled[0]), events.index("doc.set"))
 
     def test_doc_gets_exactly_one_new_tab_and_default_names(self):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
@@ -1083,6 +1115,52 @@ class NewTabTests(unittest.TestCase):
                                    "--", "codex"]), "tab9")
         self.assertEqual(run_with(["--new-tab", "proj", "--tab-name=tab9", "--", "codex"]), "tab9")
 
+    def test_default_tab_name_walks_opts_like_parse_options(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        base_tab = {"id": "tb1", "name": "", "root": row("tb1", [blk("p1", "told")])}
+
+        def run_with(argv):
+            doc = make_doc(copy.deepcopy(base_tab["root"]))
+            doc["spaces"][0]["name"] = ""
+            fake, state = self.stateful_rpc(doc)
+            rc, out, err = self.run_cli(
+                argv,
+                run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+                get_term=terms.get,
+                rpc=fake,
+            )
+            self.assertEqual((rc, err), (0, ""))
+            return state["value"]["spaces"][0]["tabs"][1]["name"]
+
+        self.assertEqual(run_with(["--new-tab", "proj", "--cwd", "/x", "--name", "w", "--", "cmd"]), "w")
+        self.assertEqual(run_with(["--new-tab", "proj", "--name=a", "--name", "b", "--", "cmd"]), "b")
+        # a template positional stops the walk, so a later --name is not seen
+        self.assertEqual(run_with(["--new-tab", "proj", "--name", "x", "template",
+                                   "--name", "y", "--", "cmd"]), "x")
+
+    def test_tab_name_must_come_right_after_the_project(self):
+        misplaced = [
+            ["--new-tab", "proj", "--name", "w", "--tab-name", "z", "--", "codex"],
+            ["--new-tab", "proj", "--name", "w", "--tab-name=z", "--", "codex"],
+        ]
+        bare = [
+            ["--new-tab", "proj", "--tab-name"],
+            ["--new-tab", "proj", "--tab-name", "--", "codex"],
+        ]
+        for argv in misplaced + bare:
+            called, rpc_calls = [], []
+            with self.subTest(argv=argv):
+                rc, out, err = self.run_cli(
+                    argv,
+                    run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+                    rpc=lambda m, p: (rpc_calls.append(m), {})[1],
+                )
+                self.assertEqual((rc, out, called, rpc_calls), (2, "", [], []))
+                if argv in misplaced:
+                    self.assertEqual(err, "hc-worker: --tab-name must come right after the project\n")
+                else:
+                    self.assertTrue(err.strip())
+
     def test_doc_set_carries_read_version_and_conflict_retries(self):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
         doc = make_doc(row("tb1", [blk("p1", "told")]))
@@ -1108,7 +1186,7 @@ class NewTabTests(unittest.TestCase):
         )
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual([v for v, _ in sets], [7, 8])  # second try used the reread version
-        self.assertEqual(gets, [7, 7, 8])  # resolve, then edit_doc's read, then the retry's reread
+        self.assertEqual(gets, [7, 7, 8, 9])  # resolve, edit's read, the retry's reread, the confirm read
         tabs = state["value"]["spaces"][0]["tabs"]
         self.assertEqual(len(tabs), 2)  # retry did not duplicate the tab
 
@@ -1120,27 +1198,31 @@ class NewTabTests(unittest.TestCase):
         doc["spaces"].append({"id": "sp_elsewhere", "name": "", "folder": "/x", "tabs": [
             {"id": "tb9", "name": "", "root": row("tb9", [blk("p9", "t8c")])}]})
         sets = []
+        labels = []
         fake, state = self.stateful_rpc(doc, sets=sets)
         rc, out, err = self.run_cli(
             ["--new-tab", "proj", "--", "codex"],
             run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
             get_term=terms.get,
             rpc=fake,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
         )
-        self.assertEqual((rc, out, err), (0, '{"address":"t8c"}\n', ""))
+        self.assertEqual((rc, out), (0, '{"address":"t8c"}\n'))
+        self.assertEqual(err, "hc-worker: t8c is already shown in another tab; not adding one\n")
         self.assertEqual(sets, [])
+        self.assertEqual(labels, [])
         self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 1)
         self.assertEqual(state["value"]["spaces"][1]["tabs"][0]["root"]["children"][0]["content"],
                          {"terminal": "t8c"})
 
     def test_block_without_content_does_not_crash_and_tab_still_added(self):
-        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        # no named space at all, so find_project_space's where walk runs over the broken block
+        terms = {"tlive": {"state": "live", "labels": {"where": "proj / 1"}}}
         doc = {"spaces": [
             {"id": "sp_bad", "name": "", "folder": "/x", "tabs": [
                 {"id": "tb_bad", "name": "", "root": {"type": "row", "id": "tb_bad",
                  "children": [{"type": "block", "id": "px"}]}}]},
-            {"id": "sp_proj", "name": "proj", "folder": "/tmp", "tabs": [
-                {"id": "tb1", "name": "", "root": row("tb1", [blk("p1", "told")])}]},
+            nt_space("sp_live", "", ["tlive"]),
         ]}
         fake, state = self.stateful_rpc(doc)
         rc, out, err = self.run_cli(
@@ -1173,23 +1255,55 @@ class NewTabTests(unittest.TestCase):
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 2)
 
-    def test_invalid_space_id_treated_as_not_found(self):
-        terms = {"tlive": {"state": "live", "labels": {"where": "proj / 1"}}}
+    def test_spaces_with_invalid_ids_are_skipped_entirely(self):
+        asked = []
+        def get(addr):
+            asked.append(addr)
+            return {"state": "live", "labels": {"where": "proj / 1"}}
         doc = {"spaces": [
             {"id": "bad id", "name": "proj", "folder": "/tmp", "tabs": [
-                {"id": "tb1", "name": "", "root": row("tb1", [blk("p1", "tlive")])}]},
+                {"id": "tb1", "name": "", "root": row("tb1", [blk("p1", "tnamed")])}]},
             {"id": "also bad!", "name": "", "folder": "/x", "tabs": [
-                {"id": "tb2", "name": "", "root": row("tb2", [blk("p2", "tx")])}]},
+                {"id": "tb2", "name": "", "root": row("tb2", [blk("p2", "twhere")])}]},
         ]}
         called = []
         rc, out, err = self.run_cli(
             ["--new-tab", "proj", "--", "codex"],
             run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            get_term=get,
+            rpc=lambda m, p: {"version": 1, "value": doc},
+        )
+        self.assertEqual((rc, out, called, asked), (2, "", [], []))
+        self.assertEqual(err, "hc-worker: no Herdr space for project proj; known: \n")
+
+    def test_named_space_names_appear_in_known(self):
+        terms = {"tlive": {"state": "live", "labels": {"where": "alpha / 3"}}}
+        doc = make_doc(row("tb1", [blk("p1", "tlive")]), space_id="sp_alpha")
+        doc["spaces"][0]["name"] = ""
+        doc["spaces"].append({"id": "sp_named", "name": "atlas", "folder": "/x", "tabs": []})
+        called = []
+        rc, out, err = self.run_cli(
+            ["--new-tab", "nope", "--", "codex"],
+            run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
             get_term=terms.get,
             rpc=lambda m, p: {"version": 1, "value": doc},
         )
         self.assertEqual((rc, out, called), (2, "", []))
-        self.assertEqual(err, "hc-worker: no Herdr space for project proj; known: proj\n")
+        self.assertEqual(err, "hc-worker: no Herdr space for project nope; known: alpha,atlas\n")
+
+    def test_where_label_without_separator_never_matches(self):
+        terms = {"tlive": {"state": "live", "labels": {"where": "standalone"}}}
+        doc = make_doc(row("tb1", [blk("p1", "tlive")]))
+        doc["spaces"][0]["name"] = ""
+        called = []
+        rc, out, err = self.run_cli(
+            ["--new-tab", "standalone", "--", "codex"],
+            run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            get_term=terms.get,
+            rpc=lambda m, p: {"version": 1, "value": doc},
+        )
+        self.assertEqual((rc, out, called), (2, "", []))
+        self.assertEqual(err, "hc-worker: no Herdr space for project standalone; known: \n")
 
     def test_hc_run_stderr_is_passed_through(self):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
@@ -1208,9 +1322,11 @@ class NewTabTests(unittest.TestCase):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
         doc = make_doc(row("tb1", [blk("p1", "told")]))
         doc["spaces"][0]["name"] = "proj"
-        for run_hc, want_rc in ((lambda a: (1, '{"error":"nope"}\n', "hc failed\n"), 1),
-                                (lambda a: (0, "not json\n", ""), 0)):
-            sets = []
+        cases = ((lambda a: (1, '{"error":"nope"}\n', "hc failed\n"), 1, "hc failed\n"),
+                 (lambda a: (0, "not json\n", ""), 0,
+                  "hc-worker: hc run printed no terminal address; no tab added\n"))
+        for run_hc, want_rc, want_err in cases:
+            sets, labels = [], []
             with self.subTest(rc=want_rc):
                 fake, state = self.stateful_rpc(doc, sets=sets)
                 rc, out, err = self.run_cli(
@@ -1218,8 +1334,9 @@ class NewTabTests(unittest.TestCase):
                     run_hc=run_hc,
                     get_term=terms.get,
                     rpc=fake,
+                    label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
                 )
-                self.assertEqual((rc, sets), (want_rc, []))
+                self.assertEqual((rc, sets, err, labels), (want_rc, [], want_err, []))
                 self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 1)
         # a signal exit still means 128+n and no doc.set
         sets = []
@@ -1288,6 +1405,7 @@ class NewTabTests(unittest.TestCase):
         doc = make_doc(row("tb1", [blk("p1", "told")]))
         doc["spaces"][0]["name"] = "proj"
         gets, sets = [], []
+        labels = []
         def fake_rpc(method, params):
             if method == "doc.get":
                 gets.append(1)
@@ -1300,17 +1418,21 @@ class NewTabTests(unittest.TestCase):
             run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
             get_term=terms.get,
             rpc=fake_rpc,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
         )
         self.assertEqual((rc, out), (0, '{"address":"t8c"}\n'))
         self.assertEqual(sets, [])
+        self.assertEqual(labels, [])
         self.assertEqual(err, "hc-worker: the space disappeared; t8c is running without a tab "
-                              "(close it: hc kill t8c && hc rm t8c, or retry)\n")
+                              "(close it: hc kill t8c && hc rm t8c)\n")
+        self.assertNotIn("retry", err)
 
     def test_edit_doc_failure_reports_running_without_a_tab(self):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
         doc = make_doc(row("tb1", [blk("p1", "told")]))
         doc["spaces"][0]["name"] = "proj"
         gets = [0]
+        labels = []
 
         def failing_rpc(method, params):
             if method == "doc.get":
@@ -1325,10 +1447,13 @@ class NewTabTests(unittest.TestCase):
             run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
             get_term=terms.get,
             rpc=failing_rpc,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
         )
         self.assertEqual(rc, 0)
         self.assertEqual(err, "hc-worker: doc.get: unavailable; t8c is running without a tab "
-                              "(close it: hc kill t8c && hc rm t8c, or retry)\n")
+                              "(close it: hc kill t8c && hc rm t8c)\n")
+        self.assertNotIn("retry", err)
+        self.assertEqual(labels, [])  # the doc step failed, so nothing was labelled
 
         # a non-Fail bug in the tab step must not escape as a traceback either
         gets[0] = 0
@@ -1343,10 +1468,13 @@ class NewTabTests(unittest.TestCase):
             run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
             get_term=terms.get,
             rpc=bug_rpc,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
         )
         self.assertEqual(rc, 0)
         self.assertIn("adding the tab failed (RuntimeError)", err)
         self.assertIn("t8c is running without a tab", err)
+        self.assertNotIn("retry", err)
+        self.assertEqual(labels, [])
 
     def test_tab_step_uses_tidy_budget_deadline(self):
         terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
@@ -1374,7 +1502,105 @@ class NewTabTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(sets, [])
         self.assertEqual(err, "hc-worker: out of time for the Herdr app document; t8c is running without "
-                              "a tab (close it: hc kill t8c && hc rm t8c, or retry)\n")
+                              "a tab (close it: hc kill t8c && hc rm t8c)\n")
+
+    def test_deadline_during_term_lookups_exits_1_without_starting(self):
+        t = [0.0]
+        terms = {
+            "t1": {"state": "live", "labels": {"where": "other / 1"}},
+            "t2": {"state": "live", "labels": {"where": "other / 2"}},
+        }
+        doc = {"spaces": [{"id": "sp1", "name": "", "folder": "/x", "tabs": [
+            {"id": "tb1", "name": "", "root": row("tb1", [blk("p1", "t1"), blk("p2", "t2")])}]}]}
+        called = []
+        def slow_get(addr):
+            t[0] += 25.0  # one lookup blows past TIDY_BUDGET
+            return terms.get(addr)
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            get_term=slow_get,
+            rpc=lambda m, p: {"version": 1, "value": copy.deepcopy(doc)},
+            clock=lambda: t[0],
+        )
+        self.assertEqual((rc, out, called), (1, "", []))
+        self.assertEqual(err, "hc-worker: out of time for the Herdr app document\n")
+
+    def test_dropped_tab_after_doc_set_reports_running_without_a_tab(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        gets, sets = [0], []
+        labels = []
+        def fake_rpc(method, params):
+            if method == "doc.get":
+                gets[0] += 1
+                # resolve, edit's read, then the confirm read: the tab is gone
+                return {"version": 1, "value": copy.deepcopy(doc)}
+            sets.append(params)
+            return {}
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=fake_rpc,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
+        )
+        self.assertEqual((rc, sets, labels), (0, [{"name": "herdr-app", "value": sets[0]["value"],
+                                                   "version": 1}], [("t8c", "sp1", sets[0]["value"]["spaces"][0]["tabs"][1]["id"])]))
+        self.assertEqual(err, "hc-worker: the Herdr app dropped the new tab; t8c is running without a tab "
+                              "(close it: hc kill t8c && hc rm t8c)\n")
+        self.assertNotIn("retry", err)
+
+    def test_label_failure_reports_couldnt_label(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        fake, state = self.stateful_rpc(doc)
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=fake,
+            label_hc=lambda a, s, tb: (1, "boom: no such terminal\nsecond line\n"),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(err, "hc-worker: couldn't label t8c (boom: no such terminal); its tab may stay empty\n")
+        self.assertEqual(len(state["value"]["spaces"][0]["tabs"]), 2)  # the tab was still added
+
+    def test_conflicts_on_every_try_print_the_no_tab_note(self):
+        terms = {"told": {"state": "live", "labels": {"where": "proj / 1"}}}
+        doc = make_doc(row("tb1", [blk("p1", "told")]))
+        doc["spaces"][0]["name"] = "proj"
+        labels = []
+        def fake_rpc(method, params):
+            if method == "doc.get":
+                return {"version": 1, "value": copy.deepcopy(doc)}
+            raise hw.DocConflict("doc.set: conflict")
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (0, '{"address":"t8c"}\n', ""),
+            get_term=terms.get,
+            rpc=fake_rpc,
+            label_hc=lambda a, s, tb: (labels.append((a, s, tb)), (0, ""))[1],
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(labels, [])
+        self.assertEqual(err, "hc-worker: the Herdr app document kept changing; gave up after 5 tries; "
+                              "t8c is running without a tab (close it: hc kill t8c && hc rm t8c)\n")
+        self.assertNotIn("retry", err)
+
+    def test_doc_get_failure_before_start_exits_1(self):
+        called = []
+        def boom(method, params):
+            raise hw.Fail("hc connect: unavailable")
+        rc, out, err = self.run_cli(
+            ["--new-tab", "proj", "--", "codex"],
+            run_hc=lambda a: (called.append(a), (0, '{"address":"t8c"}\n', ""))[1],
+            rpc=boom,
+        )
+        self.assertEqual((rc, out, called), (1, "", []))
+        self.assertEqual(err, "hc-worker: hc connect: unavailable\n")
 
 
 if __name__ == "__main__":

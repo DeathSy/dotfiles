@@ -64,6 +64,17 @@ def hc_get(addr, hc=None, *, timeout=DOC_CALL_TIMEOUT):
         return None
     return d if isinstance(d, dict) else None
 
+def hc_label(addr, space_id, tab_id, *, hc=None):
+    """`hc label <addr> herdr.space=... herdr.tab=...`, HC_* env stripped like hc_connect. Returns (rc, stderr)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HC_")}
+    try:
+        p = subprocess.run([hc or hc_path(), "label", addr, f"herdr.space={space_id}", f"herdr.tab={tab_id}"],
+                           capture_output=True, encoding="utf-8", errors="replace",
+                           timeout=DOC_CALL_TIMEOUT, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, e.__class__.__name__
+    return p.returncode, p.stderr
+
 def hc_run(args, hc=None):
     try:
         p = subprocess.run([hc or hc_path(), "run", *args], capture_output=True,
@@ -312,14 +323,20 @@ def tidy_tab(space_id, tab_id, caller, *, caller_info=None, rpc=doc_call, get_te
         (err or sys.stderr).write(f"{PROG}: tab left unchanged (missing tab, unexpected tree, or foreign terminal)\n")
     return True
 
-def find_project_space(project, value, get_term):
+def find_project_space(project, value, get_term, *, deadline=None, clock=time.monotonic):
     """Return the space id for `project` (name match first, else a live terminal whose where-label
-    matches), or (None, sorted known where-names) if there is no such space."""
+    matches), or (None, sorted known where- and space-names) if there is no such space. Spaces with
+    an id failing ID_RE are skipped entirely; every live-terminal lookup stays within the deadline."""
     for sp in value["spaces"]:
-        if sp.get("name") == project and ID_RE.fullmatch(sp["id"]):
+        if ID_RE.fullmatch(sp["id"]) and sp.get("name") == project:
             return sp["id"]
     cache, known = {}, set()
     for sp in value["spaces"]:
+        if not ID_RE.fullmatch(sp["id"]):
+            continue
+        sp_name = sp.get("name")
+        if isinstance(sp_name, str) and sp_name:
+            known.add(sp_name)
         for tb in sp["tabs"]:
             for b in blocks(tb["root"]):
                 c = b.get("content")
@@ -327,28 +344,60 @@ def find_project_space(project, value, get_term):
                 if not isinstance(addr, str) or not re.fullmatch(r"t[0-9a-z]+", addr):
                     continue
                 if addr not in cache:
-                    try:
-                        cache[addr] = get_term(addr)
-                    except Exception:
-                        cache[addr] = None  # treat a failed lookup as not live
+                    _check_deadline(deadline, clock)
+                    if get_term is hc_get and deadline is not None:
+                        cache[addr] = hc_get(addr, timeout=max(1.0, min(DOC_CALL_TIMEOUT, deadline - clock())))
+                    else:
+                        try:
+                            cache[addr] = get_term(addr)
+                        except Exception:
+                            cache[addr] = None  # treat a failed lookup as not live
                 info = cache[addr]
                 if not isinstance(info, dict) or info.get("state") != "live":
                     continue
                 labels = info.get("labels")
                 where = labels.get("where") if isinstance(labels, dict) else None
-                if not isinstance(where, str):
+                if not isinstance(where, str) or " / " not in where:
                     continue
                 name = where.split(" / ", 1)[0]
+                if not name:
+                    continue
                 known.add(name)
-                if name == project and ID_RE.fullmatch(sp["id"]):
+                if name == project:
                     return sp["id"]
     return None, sorted(known)
 
-def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
+def walk_default_name(opts):
+    """The last --name value from a parse_options-shaped walk of opts: VALUE_OPTS consume the next
+    token, `--opt=value` forms are single tokens, and the first non-option token (the template
+    positional) stops the walk."""
+    name, i = None, 0
+    while i < len(opts):
+        opt = opts[i]
+        if opt in ("--label", "-l"):
+            i += 2
+        elif opt.startswith("--label=") or opt.startswith("-l=") or (opt.startswith("-l") and len(opt) > 2):
+            i += 1
+        elif opt in VALUE_OPTS:
+            if opt == "--name" and i + 1 < len(opts):
+                name = opts[i + 1]
+            i += 2
+        elif opt.startswith("--name="):
+            name = opt.split("=", 1)[1]
+            i += 1
+        elif opt.startswith("-"):
+            i += 1
+        else:
+            break
+    return name
+
+def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call, label_hc=hc_label,
                 clock=time.monotonic, out=None, err=None):
     """`--new-tab <project>`: start a session that outlives the caller as its own tab in the
-    project's Herdr space. Returns the exit code (hc run's)."""
+    project's Herdr space. The terminal starts WITHOUT Herdr labels; once the tab is in the
+    document the terminal is labelled with `hc label`. Returns the exit code (hc run's)."""
     out, err = (sys.stdout if out is None else out), (sys.stderr if err is None else err)
+    deadline = clock() + TIDY_BUDGET
     if len(argv) < 2 or not NAME_RE.fullmatch(argv[1]):
         err.write(USAGE); return 2
     project, rest = argv[1], argv[2:]
@@ -365,18 +414,15 @@ def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
     opts, cmd = rest[:sep], rest[sep + 1:]
     if not cmd:
         err.write(USAGE); return 2
+    if any(o == "--tab-name" or o.startswith("--tab-name=") for o in opts):
+        err.write(f"{PROG}: --tab-name must come right after the project\n"); return 2
     try:
         missing = parse_options(opts)
     except ValueError as e:
         err.write(f"{PROG}: {e}\n"); return 2
     if tab_name is None:
-        names = []
-        for i, o in enumerate(opts):
-            if o == "--name" and i + 1 < len(opts):
-                names.append(opts[i + 1])
-            elif o.startswith("--name="):
-                names.append(o.split("=", 1)[1])
-        tab_name = names[-1] if names else project
+        walked = walk_default_name(opts)
+        tab_name = project if walked is None else walked
     if not NAME_RE.fullmatch(tab_name):
         err.write(f"{PROG}: bad tab name\n"); return 2
     try:
@@ -386,31 +432,40 @@ def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
     value = cur.get("value")
     if value is None or not doc_shape_ok(value):
         err.write(f"{PROG}: the Herdr app document has an unexpected shape\n"); return 1
-    found = find_project_space(project, value, get_term)
+    try:
+        found = find_project_space(project, value, get_term, deadline=deadline, clock=clock)
+    except Fail as e:
+        err.write(f"{PROG}: {e}\n"); return 1
     if not isinstance(found, str):
         err.write(f"{PROG}: no Herdr space for project {project}; known: {','.join(found[1])}\n"); return 2
     space_id = found
     tab, block = "tb" + secrets.token_hex(16), "pd" + secrets.token_hex(16)
-    rc, stdout, stderr = run_hc([*missing, "--no-parent",
-                                 f"--label=herdr.space={space_id}", f"--label=herdr.tab={tab}",
-                                 *opts, "--", *cmd])
+    rc, stdout, stderr = run_hc([*missing, "--no-parent", *opts, "--", *cmd])
     if rc < 0:
         rc = 128 + (-rc)
     out.write(stdout); out.flush()
     if stderr:
         err.write(stderr)
     addr = parse_address(stdout) if rc == 0 else None
-    if rc != 0 or not addr:
+    if rc != 0:
         return rc
-    space_gone = [False]
+    if not addr:
+        err.write(f"{PROG}: hc run printed no terminal address; no tab added\n")
+        return rc
+    space_gone, already_other = [False], [False]
     def change(v):
         sp = next((sp for sp in v["spaces"] if sp["id"] == space_id), None)
         if sp is None:
             space_gone[0] = True
             return None
-        if any(isinstance(b.get("content"), dict) and b["content"].get("terminal") == addr
-               for s in v["spaces"] for other in s["tabs"] for b in blocks(other["root"])):
-            return None  # already shown somewhere (an earlier write landed)
+        holders = [tb for s in v["spaces"] for tb in s["tabs"]
+                   if any(isinstance(b.get("content"), dict) and b["content"].get("terminal") == addr
+                          for b in blocks(tb["root"]))]
+        if holders:
+            if any(tb["id"] == tab for tb in holders):
+                return None  # an earlier write of ours landed; count it as success
+            already_other[0] = True
+            return None
         sp["tabs"].append({"id": tab, "name": tab_name,
                            "root": {"type": "row", "id": tab,
                                     "children": [{"type": "block", "id": block,
@@ -418,22 +473,45 @@ def run_new_tab(argv, *, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
         return v
     def no_tab_note(reason):
         err.write(f"{PROG}: {reason}; {addr} is running without a tab "
-                  f"(close it: hc kill {addr} && hc rm {addr}, or retry)\n")
+                  f"(close it: hc kill {addr} && hc rm {addr})\n")
+    added = False
     try:
-        edit_doc(change, rpc=rpc, deadline=clock() + TIDY_BUDGET, clock=clock)
+        edit_doc(change, rpc=rpc, deadline=deadline, clock=clock)
+        added = True
     except Fail as e:
         no_tab_note(str(e))
     except Exception as e:
         no_tab_note(f"adding the tab failed ({e.__class__.__name__})")
     if space_gone[0]:
         no_tab_note("the space disappeared")
+        added = False
+    if already_other[0]:
+        err.write(f"{PROG}: {addr} is already shown in another tab; not adding one\n")
+        return rc
+    if not added:
+        return rc
+    lrc, lerr = label_hc(addr, space_id, tab)
+    if lrc != 0:
+        lines = (lerr or "").splitlines()
+        err.write(f"{PROG}: couldn't label {addr} ({lines[0] if lines else 'exit ' + str(lrc)}); "
+                  f"its tab may stay empty\n")
+    try:
+        v2 = rpc("doc.get", {"name": APP_DOC}).get("value")
+    except Fail:
+        v2 = None
+    if isinstance(v2, dict) and doc_shape_ok(v2):
+        _, _, tb2 = find_tab(v2, space_id, tab)
+        if not (tb2 is not None and any(isinstance(b.get("content"), dict)
+                                        and b["content"].get("terminal") == addr for b in blocks(tb2["root"]))):
+            err.write(f"{PROG}: the Herdr app dropped the new tab; {addr} is running without a tab "
+                      f"(close it: hc kill {addr} && hc rm {addr})\n")
     return rc
 
 def read_caller_tab(caller, get_term):
     info = get_term(caller)
     return (info, *tab_labels(info)) if info is not None else (None, None, None)
 
-def main(argv=None, *, env=None, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
+def main(argv=None, *, env=None, run_hc=hc_run, get_term=hc_get, rpc=doc_call, label_hc=hc_label,
          clock=time.monotonic, sleep=time.sleep, out=None, err=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     env = os.environ if env is None else env
@@ -443,7 +521,8 @@ def main(argv=None, *, env=None, run_hc=hc_run, get_term=hc_get, rpc=doc_call,
     if argv in (["--help"], ["-h"]):
         out.write(USAGE); return 0
     if argv[0] == "--new-tab":
-        return run_new_tab(argv, run_hc=run_hc, get_term=get_term, rpc=rpc, clock=clock, out=out, err=err)
+        return run_new_tab(argv, run_hc=run_hc, get_term=get_term, rpc=rpc, label_hc=label_hc,
+                           clock=clock, out=out, err=err)
     caller = (env.get("HC_TERMINAL_ID") or "").strip()
     if argv[0] == "--tidy":
         if len(argv) != 1:
