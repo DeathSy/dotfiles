@@ -407,7 +407,9 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   `workstation06`, db `litellm`, no password). Prisma's client is generated
   once after install (`prisma generate --schema …/litellm/proxy/schema.prisma`).
   systemd user unit `llm-gateway`; it waits up to 3 minutes for PostgreSQL
-  (`pg_isready`) before starting. Recovery after a node6 reboot hasn't been
+  (`pg_isready`) before starting, and `TimeoutStopSec=90` (since 2026-12-11;
+  at 30 s a restart with requests in flight ended in a SIGKILL) lets in-flight
+  requests finish; a restart takes about 40 s. Recovery after a node6 reboot hasn't been
   tested yet. One process (`--num_workers 1`): the session pins, rate limits
   and the key cache live in process memory and there's no Redis, so more
   processes would split them.
@@ -429,7 +431,10 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   5xx, times out, 401 or 429 is cooled down for 60 s after its first error
   and the request retried on one other (`allowed_fails: 0`,
   `num_retries: 1` since 2026-12-11, so one bad request cools at most two of
-  the three workers; with `num_retries: 2` it could cool all three); 404s never cool
+  the three workers; with `num_retries: 2` it could cool all three; a session
+  pinned to a worker that dies still moves on its first follow-up with
+  `num_retries: 1`, checked 2026-12-11 with a throwaway LiteLLM on the same
+  settings and a killed relay standing in for the dead worker); 404s never cool
   a worker (`allowed_fails_policy: NotFoundErrorAllowedFails: 1000`) and other
   4xx such as context-length 400s never do. A session pinned to a cooled
   worker re-pins to whichever worker answers its next turn
