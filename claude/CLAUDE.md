@@ -76,7 +76,7 @@ Qwen4 runs free on the office GPU cluster. DeepSeek is paid per token via OpenRo
 
 Who gets what:
 
-- Default for any task with a clear definition of done and validation (files, changes, checks), user-facing and high-stakes included: Qwen4 in pi; it's free, use it as much as possible. DeepSeek if it's down or falls short. Both reviews still apply. pi has no shell: the main session runs checks, feeds back failures. Neither ever reviews.
+- Default for any task with a clear definition of done and validation (files, changes, checks), user-facing and high-stakes included: Qwen4 in pi, free: use it as much as possible. DeepSeek if it's down or falls short. Both reviews still apply. Via `pi-sandboxed`: it runs its own checks; the main session re-runs them. Neither ever reviews.
 - Coding that needs exploration or judgment a spec can't pin down, docs, slides: agy Neon high (`gemini-4-neon-xhigh` for hard edits); at quota, Codex Sol.
 - Bulk/mechanical work (renames, fixtures, migrations, test fixes): Codex Sol at medium/high effort.
 - Hard analysis, investigations and second opinions without edits: Codex Astra xhigh.
