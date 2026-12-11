@@ -109,6 +109,8 @@
 (deny signal)
 (allow signal (target same-sandbox))
 (deny appleevent-send)
+;; No synthetic keyboard/mouse events (they would act with the terminal app's grants).
+(deny hid-control)
 ;; Preferences go through cfprefsd, around the file rules: no reading or writing app defaults
 ;; (a Terminal startup command or a URL handler would run later, outside). Nor launching via
 ;; LaunchServices, submitting launchd jobs, authorization rights or distributed notifications.
