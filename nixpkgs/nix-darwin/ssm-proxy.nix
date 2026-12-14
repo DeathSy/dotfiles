@@ -9,7 +9,6 @@
 let
   cfg = config.home-manager.users.ksotis.dotfiles.ssmProxy;
   ns = "/usr/sbin/networksetup";
-  base = "http://127.0.0.1:${toString cfg.pacPort}/proxy.pac";
 in {
   home-manager.users.ksotis.dotfiles.ssmProxy.enable = true;
 
@@ -27,7 +26,7 @@ in {
         fi
       '' else ''
         case "$cur_url" in
-          "${base}"*) if [ "$cur_on" = Yes ]; then
+          "http://127.0.0.1:"*"/proxy.pac?v="*) if [ "$cur_on" = Yes ]; then
               echo "ssm-proxy: inactive, auto proxy off on $svc" >&2
               ${ns} -setautoproxystate "$svc" off || true
             fi ;;
