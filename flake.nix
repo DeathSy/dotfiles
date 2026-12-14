@@ -58,6 +58,7 @@
 							./nixpkgs/home-manager/starship.nix
 							./nixpkgs/home-manager/zsh.nix
 							./nixpkgs/home-manager/tmux.nix
+							./nixpkgs/home-manager/ssm-proxy.nix
 							./nixpkgs/home-manager/ai
 							private.outPath
 						];

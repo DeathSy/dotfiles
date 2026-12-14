@@ -1,7 +1,7 @@
 # garage: the main Mac. Added on top of the shared config in flake.nix.
 # Raycast and JankyBorders run only here.
 { ... }: {
-  imports = [ ../nix-darwin/jankyborders.nix ];
+  imports = [ ../nix-darwin/jankyborders.nix ../nix-darwin/ssm-proxy.nix ];
 
   networking.computerName = "ksotis";
 
