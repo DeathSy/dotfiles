@@ -172,15 +172,38 @@ def get_public_ip(interface):
     return str(addr), None
 
 
-def _cymru_txt(cmd):
-    """Run a dig TXT query and return the first answer line without quotes, or None."""
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+def _cymru_lines(server, host):
+    """Run a dig TXT query and return every answer line without quotes ([] on failure)."""
+    res = subprocess.run(
+        [DIG, *server, "+short", "+time=2", "+tries=2", "TXT", host],
+        capture_output=True, text=True, timeout=5,
+    )
     if res.returncode != 0:
-        return None
-    lines = [line.strip().strip('"')
-             for line in (res.stdout or "").splitlines()
-             if line.strip() and not line.strip().startswith(";")]
-    return lines[0] if lines else None
+        return []
+    return [line.strip().strip('"')
+            for line in (res.stdout or "").splitlines()
+            if line.strip() and not line.strip().startswith(";")]
+
+
+def _lookup_as_name(server, asn):
+    """Return the AS name for an ASN via Team Cymru, or "" when unavailable."""
+    try:
+        lines = _cymru_lines(server, f"AS{asn}.asn.cymru.com")
+    except Exception:
+        return ""
+    if lines:
+        parts = [f.strip() for f in lines[0].split("|")]
+        if len(parts) >= 5:
+            return re.sub(r", [A-Z]{2}$", "", parts[4]).strip()
+    return ""
+
+
+def _prefix_len(fields):
+    """Prefix length from the 2nd '|' field (e.g. '1.2.3.0/24'), or -1 when unparsable."""
+    if len(fields) < 2 or "/" not in fields[1]:
+        return -1
+    tail = fields[1].split("/", 1)[1]
+    return int(tail) if tail.isdigit() else -1
 
 
 def lookup_asn(ip, gateway=None):
@@ -188,26 +211,24 @@ def lookup_asn(ip, gateway=None):
     server = [f"@{gateway}"] if gateway else []
     reverse = ".".join(reversed(ip.split("."))) + ".origin.asn.cymru.com"
     try:
-        line = _cymru_txt([DIG, *server, "+short", "+time=2", "+tries=1", "TXT", reverse])
+        lines = _cymru_lines(server, reverse)
     except Exception as exc:
         return None, None, f"dig origin lookup ({type(exc).__name__})"
-    if not line:
+    if not lines:
         return None, None, "dig origin lookup: no answer"
-    fields = [f.strip() for f in line.split("|")]
+    # One line per covering BGP prefix, in varying order: take the most specific route.
+    # Ties or unparsable prefixes keep the first such line.
+    best, best_len = None, None
+    for line in lines:
+        plen = _prefix_len([f.strip() for f in line.split("|")])
+        if best is None or plen > best_len:
+            best, best_len = line, plen
+    fields = [f.strip() for f in best.split("|")]
     asn_tokens = fields[0].split() if fields else []
     if not asn_tokens or not asn_tokens[0].isdigit():
         return None, None, "dig origin lookup: no valid ASN"
     asn = int(asn_tokens[0])
-    as_name = ""
-    try:
-        line2 = _cymru_txt([DIG, *server, "+short", "+time=2", "+tries=1", "TXT", f"AS{asn}.asn.cymru.com"])
-    except Exception:
-        line2 = None
-    if line2:
-        parts = [f.strip() for f in line2.split("|")]
-        if len(parts) >= 5:
-            as_name = re.sub(r", [A-Z]{2}$", "", parts[4]).strip()
-    return asn, as_name, None
+    return asn, _lookup_as_name(server, asn), None
 
 
 def read_state(path):
@@ -247,6 +268,18 @@ def resolve_provider(interface, gateway=None, state_path=None):
         return (cache or None), False, err or "no public IP"
     if cache.get("ip") == ip and cache.get("asn"):
         cached = dict(cache)
+        if not cached["as_name"]:
+            # The ASN is known, so the lookup still counts as successful; just retry the name.
+            name = _lookup_as_name([f"@{gateway}"] if gateway else [], cached["asn"])
+            if name:
+                cached["as_name"] = name
+                cached["provider"] = (PROVIDER_NAMES.get(cached["asn"]) or name
+                                      or f"AS{cached['asn']}")
+                if state_path:
+                    try:
+                        write_state(state_path, cached)
+                    except Exception as exc:
+                        log(f"state write failed: {exc}")
         cached["provider"] = PROVIDER_NAMES.get(cached["asn"]) or cached["as_name"] or f"AS{cached['asn']}"
         return cached, True, None
     asn, as_name, err = lookup_asn(ip, gateway)

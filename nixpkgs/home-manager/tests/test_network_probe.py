@@ -149,6 +149,50 @@ class TestCymru(unittest.TestCase):
         self.assertEqual(as_name, "Some Net")
         self.assertIsNone(err)
 
+    def test_two_origin_lines_longest_prefix_wins_first_order(self):
+        run, _ = make_run(origin_body='"45430 | 203.0.112.0/20 | TH | apnic | 2010-11-25"\n'
+                                      '"131445 | 203.0.113.0/24 | TH | apnic | 2010-11-25"\n')
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("203.0.113.5")
+        self.assertEqual(asn, 131445)
+        self.assertIsNone(err)
+
+    def test_two_origin_lines_longest_prefix_wins_second_order(self):
+        run, _ = make_run(origin_body='"131445 | 203.0.113.0/24 | TH | apnic | 2010-11-25"\n'
+                                      '"45430 | 203.0.112.0/20 | TH | apnic | 2010-11-25"\n')
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("203.0.113.5")
+        self.assertEqual(asn, 131445)
+        self.assertIsNone(err)
+
+    def test_equal_prefix_lengths_first_line_wins(self):
+        run, _ = make_run(origin_body='"45430 | 203.0.112.0/20 | TH | apnic | 2010-11-25"\n'
+                                      '"131445 | 203.0.113.0/20 | TH | apnic | 2010-11-25"\n')
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("203.0.113.5")
+        self.assertEqual(asn, 45430)
+        self.assertIsNone(err)
+
+    def test_unparsable_prefix_falls_back_to_first_line(self):
+        run, _ = make_run(origin_body='"45430 | not-a-prefix | TH | apnic | 2010-11-25"\n'
+                                      '"131445 | also-bad | TH | apnic | 2010-11-25"\n')
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("203.0.113.5")
+        self.assertEqual(asn, 45430)
+        self.assertIsNone(err)
+
+    def test_cymru_digs_use_tries_2(self):
+        run, calls = make_run()
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("1.2.3.4")
+        self.assertEqual(asn, 131445)
+        self.assertIsNone(err)
+        queries = cymru_calls(calls)
+        self.assertEqual(len(queries), 2)
+        for cmd in queries:
+            self.assertIn("+tries=2", cmd)
+            self.assertIn("+time=2", cmd)
+
     def test_only_comment_lines_is_no_answer(self):
         run, _ = make_run(origin_body=";; connection timed out; no servers could be reached\n")
         with mock.patch.object(mod.subprocess, "run", run):
@@ -232,6 +276,52 @@ class TestCache(unittest.TestCase):
                 info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
             self.assertTrue(ok)
             self.assertIsNone(err)
+            self.assertEqual(info["provider"], "AIS")
+            self.assertEqual([c for c in calls if c[0] == mod.DIG], [])
+
+    def test_cache_hit_empty_as_name_retries_only_as_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "provider.json")
+            mod.write_state(state_path, {"ip": "1.2.3.4", "asn": 131445,
+                                         "as_name": "", "provider": "AS131445"})
+            run, calls = make_run()
+            with mock.patch.object(mod.subprocess, "run", run):
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            digs = [c for c in calls if c[0] == mod.DIG]
+            self.assertEqual(len(digs), 1)
+            self.assertEqual(digs[0][-1], "AS131445.asn.cymru.com")
+            self.assertEqual(info["as_name"], "AIS3G-2100-AS-AP - Advance Wireless Network")
+            self.assertEqual(info["provider"], "AIS")
+            saved = json.loads(Path(state_path).read_text())
+            self.assertEqual(saved["as_name"], "AIS3G-2100-AS-AP - Advance Wireless Network")
+            self.assertEqual(saved["provider"], "AIS")
+
+    def test_cache_hit_empty_as_name_still_succeeds_when_name_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "provider.json")
+            mod.write_state(state_path, {"ip": "1.2.3.4", "asn": 131445,
+                                         "as_name": "", "provider": "AS131445"})
+            run, calls = make_run(asname_rc=9)
+            with mock.patch.object(mod.subprocess, "run", run):
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(info["provider"], "AIS")
+            digs = [c for c in calls if c[0] == mod.DIG]
+            self.assertEqual([c[-1] for c in digs], ["AS131445.asn.cymru.com"])
+
+    def test_cache_hit_non_empty_as_name_no_dig(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "provider.json")
+            mod.write_state(state_path, {"ip": "1.2.3.4", "asn": 131445,
+                                         "as_name": "AIS3G-2100-AS-AP - Advance Wireless Network",
+                                         "provider": "AIS"})
+            run, calls = make_run()
+            with mock.patch.object(mod.subprocess, "run", run):
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
+            self.assertTrue(ok)
             self.assertEqual(info["provider"], "AIS")
             self.assertEqual([c for c in calls if c[0] == mod.DIG], [])
 
