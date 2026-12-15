@@ -38,15 +38,15 @@ host metrics from both always-on Macs without opening any network port.
   `network_probe_success{probe}`, `network_probe_duration_seconds{probe}` (ping
   RTT for `router`/`internet`, wall time for `dns`/`https`; emitted only on
   success), and `network_probe_last_run_seconds` to `network.prom` in the
-  textfile directory. It also records the active ISP: a fifth parallel job fetches the
-  public IPv4 from Cloudflare's `1.1.1.1/cdn-cgi/trace` bound to `en0` (never WARP) and
-  resolves it in Team Cymru DNS, queried via the router's DNS (the gateway), into an ASN
-  and AS name (`network_wan_provider_info` and `network_wan_provider_lookup_success`), cached
-  by IP in `~/.local/state/network-probe/provider.json` (`--state`); outages keep the last ISP.
-  The gateway lookup and pings bind to `en0` (never a WARP
-  `utun`), and pings use `-c 3 -o -t 2` to retry on single-packet loss while
-  exiting on the first reply. Runs on `garage-server` because it is always on
-  and scraped locally by Prometheus, so samples survive an internet outage. It
+  textfile directory. It also records the active ISP: a fifth job reads the public
+  IPv4 from Cloudflare's `1.1.1.1/cdn-cgi/trace` over `en0` and resolves it with
+  Team Cymru DNS (via the router) into `network_wan_provider_info{asn,provider}`
+  plus `network_wan_provider_lookup_success`, cached by IP in `--state`
+  (`~/.local/state/network-probe/provider.json`); outages keep the last ISP. The
+  gateway lookup and pings bind to `en0` (never a WARP `utun`), and pings use
+  `-c 3 -o -t 2` to retry on single-packet loss while exiting on the first reply.
+  Runs on `garage-server` because it is always on and scraped locally by
+  Prometheus, so samples survive an internet outage. It
   reaches the Deco over Wi-Fi (`en0`), so a failed `router` probe can also mean
   its own Wi-Fi dropped; `dns` can still pass for up to the record's TTL from
   the Deco's cache, making `internet` the primary outage signal.

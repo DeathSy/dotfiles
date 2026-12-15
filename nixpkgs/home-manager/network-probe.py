@@ -246,7 +246,12 @@ def read_state(path):
         return {}
     if not isinstance(data.get("ip"), str) or not isinstance(data.get("as_name"), str):
         return {}
+    data["provider"] = provider_name(data["asn"], data["as_name"])
     return data
+
+
+def provider_name(asn, as_name):
+    return PROVIDER_NAMES.get(asn) or as_name or f"AS{asn}"
 
 
 def write_state(path, state):
@@ -273,20 +278,17 @@ def resolve_provider(interface, gateway=None, state_path=None):
             name = _lookup_as_name([f"@{gateway}"] if gateway else [], cached["asn"])
             if name:
                 cached["as_name"] = name
-                cached["provider"] = (PROVIDER_NAMES.get(cached["asn"]) or name
-                                      or f"AS{cached['asn']}")
+                cached["provider"] = provider_name(cached["asn"], name)
                 if state_path:
                     try:
                         write_state(state_path, cached)
                     except Exception as exc:
                         log(f"state write failed: {exc}")
-        cached["provider"] = PROVIDER_NAMES.get(cached["asn"]) or cached["as_name"] or f"AS{cached['asn']}"
         return cached, True, None
     asn, as_name, err = lookup_asn(ip, gateway)
     if asn is None:
         return (cache or None), False, err
-    provider = PROVIDER_NAMES.get(asn) or as_name or f"AS{asn}"
-    info = {"ip": ip, "asn": asn, "as_name": as_name, "provider": provider}
+    info = {"ip": ip, "asn": asn, "as_name": as_name, "provider": provider_name(asn, as_name)}
     if state_path:
         try:
             write_state(state_path, info)
