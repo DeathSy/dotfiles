@@ -68,7 +68,7 @@ Rankings, higher = better. Cost reflects what i actually pay (OpenAI and Google 
 | fable                       | Claude Code | 2    | 9            | 9     |
 | Neon (`gemini-4-neon-high`) | agy         | 9    | 9            | 6     |
 | Sol (`gpt-6.2-sol`)         | Codex       | 9    | 8            | 5     |
-| Astra (`gpt-6.2-astra`)     | Codex       | 8    | 9            | 6     |
+| Astra (`gpt-6.3-astra`)     | Codex       | 8    | 9            | 6     |
 | DeepSeek V4.1 Flash (`openrouter/deepseek/deepseek-v4.1-flash`) | pi | 8 | 6 | 4 |
 | Qwen4 35B-A3B (`workstation/qwen4-35b-a3b`) | pi | 10 | 5 | 4 |
 
