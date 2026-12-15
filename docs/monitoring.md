@@ -38,7 +38,13 @@ host metrics from both always-on Macs without opening any network port.
   `network_probe_success{probe}`, `network_probe_duration_seconds{probe}` (ping
   RTT for `router`/`internet`, wall time for `dns`/`https`; emitted only on
   success), and `network_probe_last_run_seconds` to `network.prom` in the
-  textfile directory. The gateway lookup and pings bind to `en0` (never a WARP
+  textfile directory. It also records the active ISP: a fifth parallel job
+  fetches the public IPv4 from Cloudflare's `1.1.1.1/cdn-cgi/trace` bound to
+  `en0` (never WARP) and resolves it via Team Cymru DNS to an ASN and AS name
+  (`network_wan_provider_info{asn,provider,as_name}` and
+  `network_wan_provider_lookup_success`), caching the result by public IP in
+  `~/.local/state/network-probe/provider.json` (`--state`). During an outage
+  the last known provider is kept, so downtime counts against it. The gateway lookup and pings bind to `en0` (never a WARP
   `utun`), and pings use `-c 3 -o -t 2` to retry on single-packet loss while
   exiting on the first reply. Runs on `garage-server` because it is always on
   and scraped locally by Prometheus, so samples survive an internet outage. It

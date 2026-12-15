@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Probe LAN router, internet link, router DNS, and HTTPS into a node_exporter textfile.
+"""Probe LAN router, internet link, router DNS, HTTPS, and the active ISP into a node_exporter textfile.
 
-Usage: network-probe [--interface IFACE] [--dry-run] [<output.prom>]
+Usage: network-probe [--interface IFACE] [--state PATH] [--dry-run] [<output.prom>]
 Metrics: network_probe_success{probe}, network_probe_duration_seconds{probe},
-network_probe_last_run_seconds (probes: router, internet, dns, https).
+network_probe_last_run_seconds (probes: router, internet, dns, https),
+network_wan_provider_info, network_wan_provider_lookup_success.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -25,7 +28,10 @@ PROBES = ("router", "internet", "dns", "https")
 INTERNET_TARGETS = ("1.1.1.1", "8.8.8.8")
 DNS_QUERY_HOST = "www.google.com"
 HTTPS_URL = "https://www.google.com/generate_204"
+TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
 PING_RTT_RE = re.compile(r"\btime=([0-9]+(?:\.[0-9]+)?)\s*ms\b")
+# Team Cymru ASNs mapped to a short provider name (AIS wired line, TRUE 5G failover).
+PROVIDER_NAMES = {131445: "AIS", 133481: "AIS", 7470: "TRUE", 132061: "TRUE", 24378: "TRUE"}
 
 
 def log(msg):
@@ -139,6 +145,109 @@ def probe_https():
     return False, None, f"curl rc={res.returncode} http={code or 'none'}" + (f": {detail}" if detail else "")
 
 
+def get_public_ip(interface):
+    """Return (ipv4, error) from Cloudflare's trace endpoint bound to `interface`."""
+    try:
+        res = subprocess.run(
+            [CURL, "-sS", "-m", "4", "--interface", interface, TRACE_URL],
+            capture_output=True, text=True, timeout=5,
+        )
+    except Exception as exc:
+        return None, f"curl trace ({type(exc).__name__})"
+    if res.returncode != 0:
+        return None, f"curl trace rc={res.returncode}"
+    ip = None
+    for line in (res.stdout or "").splitlines():
+        if line.startswith("ip="):
+            ip = line[3:].strip()
+            break
+    if not ip:
+        return None, "curl trace missing ip="
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return None, "curl trace ip not parseable"
+    if addr.version != 4:
+        return None, "curl trace ip not IPv4"
+    return str(addr), None
+
+
+def _cymru_txt(cmd):
+    """Run a dig TXT query and return the first answer line without quotes, or None."""
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
+    if res.returncode != 0:
+        return None
+    lines = [line.strip().strip('"') for line in (res.stdout or "").splitlines() if line.strip()]
+    return lines[0] if lines else None
+
+
+def lookup_asn(ip):
+    """Return (asn, as_name, error) for an IPv4 address via Team Cymru DNS."""
+    reverse = ".".join(reversed(ip.split("."))) + ".origin.asn.cymru.com"
+    try:
+        line = _cymru_txt([DIG, "+short", "+time=2", "+tries=1", "TXT", reverse])
+    except Exception as exc:
+        return None, None, f"dig origin lookup ({type(exc).__name__})"
+    if not line:
+        return None, None, "dig origin lookup: no answer"
+    fields = [f.strip() for f in line.split("|")]
+    asn_tokens = fields[0].split() if fields else []
+    if not asn_tokens or not asn_tokens[0].isdigit():
+        return None, None, "dig origin lookup: no valid ASN"
+    asn = int(asn_tokens[0])
+    as_name = ""
+    try:
+        line2 = _cymru_txt([DIG, "+short", "+time=2", "+tries=1", "TXT", f"AS{asn}.asn.cymru.com"])
+    except Exception:
+        line2 = None
+    if line2:
+        parts = [f.strip() for f in line2.split("|")]
+        if len(parts) >= 5:
+            as_name = re.sub(r", [A-Z]{2}$", "", parts[4]).strip()
+    return asn, as_name, None
+
+
+def read_state(path):
+    """Load the provider cache JSON; a missing or broken file yields an empty dict."""
+    if not path:
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def write_state(path, state):
+    path = Path(path).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f"{path.name}.tmp"
+    with tmp_path.open("w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def resolve_provider(interface, state_path=None):
+    """Return (info, ok, error). `info` is the cached dict when known, else None."""
+    cache = read_state(state_path)
+    ip, err = get_public_ip(interface)
+    if not ip:
+        return (cache or None), False, err or "no public IP"
+    if cache.get("ip") == ip and cache.get("asn"):
+        return cache, True, None
+    asn, as_name, err = lookup_asn(ip)
+    if asn is None:
+        return (cache or None), False, err
+    provider = PROVIDER_NAMES.get(asn) or as_name or f"AS{asn}"
+    info = {"ip": ip, "asn": asn, "as_name": as_name, "provider": provider}
+    if state_path:
+        write_state(state_path, info)
+    return info, True, None
+
+
 def safe_run(fn, *args):
     try:
         return fn(*args)
@@ -146,7 +255,14 @@ def safe_run(fn, *args):
         return False, None, f"unexpected error ({type(exc).__name__})"
 
 
-def render(results, last_run):
+def escape_label(value):
+    return (str(value)
+            .replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("\n", "\\n"))
+
+
+def render(results, last_run, provider=None, provider_ok=False):
     success_lines = [
         f'network_probe_success{{probe="{name}"}} {1 if results[name][0] else 0}'
         for name in PROBES
@@ -156,6 +272,15 @@ def render(results, last_run):
         for name in PROBES
         if results[name][0] and results[name][1] is not None
     ]
+    provider_info_lines = []
+    if provider:
+        provider_info_lines = [
+            'network_wan_provider_info{{asn="{asn}",provider="{provider}",as_name="{as_name}"}} 1'.format(
+                asn=escape_label(provider.get("asn", "")),
+                provider=escape_label(provider.get("provider", "")),
+                as_name=escape_label((provider.get("as_name") or "")[:100]),
+            )
+        ]
     families = [
         ("network_probe_success", "Whether the network probe succeeded (1) or failed (0).", success_lines),
         ("network_probe_duration_seconds",
@@ -163,6 +288,12 @@ def render(results, last_run):
          duration_lines),
         ("network_probe_last_run_seconds", "Unix timestamp of the last network probe run.",
          [f"network_probe_last_run_seconds {int(last_run)}"]),
+        ("network_wan_provider_info",
+         "Active internet provider (current or cached), labelled by ASN, short name and full AS name.",
+         provider_info_lines),
+        ("network_wan_provider_lookup_success",
+         "Whether the active-provider lookup succeeded (1) or failed (0).",
+         [f"network_wan_provider_lookup_success {1 if provider_ok else 0}"]),
     ]
     out = []
     for name, help_text, samples in families:
@@ -189,6 +320,10 @@ def main(argv=None):
         "--interface", default=DEFAULT_INTERFACE,
         help=f"Network interface to bind probes and gateway lookup to (default: {DEFAULT_INTERFACE}).",
     )
+    parser.add_argument(
+        "--state", default=None,
+        help="Optional JSON state file caching the active provider by public IP (no cache when unset).",
+    )
     args = parser.parse_args(argv)
     if not args.dry_run and not args.output:
         parser.error("output path is required unless --dry-run is set")
@@ -203,17 +338,23 @@ def main(argv=None):
         "internet": (probe_internet, interface),
         "dns": (probe_dns, gateway),
         "https": (probe_https,),
+        "provider": (resolve_provider, interface, args.state),
     }
     results = {}
-    with ThreadPoolExecutor(max_workers=len(PROBES)) as pool:
+    with ThreadPoolExecutor(max_workers=len(PROBES) + 1) as pool:
         futures = {name: pool.submit(safe_run, *spec) for name, spec in tasks.items()}
         for name in PROBES:
             ok, dur, err = futures[name].result()
             results[name] = (ok, dur)
             if not ok:
                 log(f"{name} failed: {err}")
+        provider, provider_ok, provider_err = futures["provider"].result()
+        if not provider:
+            provider = None
+        if not provider_ok:
+            log(f"provider failed: {provider_err}")
 
-    text = render(results, time.time())
+    text = render(results, time.time(), provider=provider, provider_ok=provider_ok)
     if args.dry_run:
         sys.stdout.write(text)
     else:
