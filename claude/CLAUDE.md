@@ -76,13 +76,12 @@ Qwen4 runs free on the office GPU cluster. DeepSeek is paid per token via OpenRo
 
 Who gets what:
 
-- Default for any task with a clear definition of done and validation (files, changes, checks), user-facing and high-stakes included: Qwen4 in pi, free: use it as much as possible. DeepSeek if it's down or falls short. Both reviews still apply. Via `pi-sandboxed`: it runs its own checks; the main session re-runs them. Neither ever reviews.
-- Coding that needs exploration or judgment a spec can't pin down, docs, slides: agy Neon high (`gemini-4-neon-xhigh` for hard edits); at quota, Codex Sol.
-- Bulk/mechanical work (renames, fixtures, migrations, test fixes): Codex Sol at medium/high effort.
+- Default for any task with a clear definition of done and validation (files, changes, checks), user-facing and high-stakes included: Qwen4 in pi, free: use it as much as possible, however hard the task looks (split it or sharpen the spec instead). Switch only after its result fails checks or review twice, or it's down: DeepSeek, then Neon. Both reviews still apply. Via `pi-sandboxed`: it runs its own checks; the main session re-runs them. Neither ever reviews.
+- Only when no definition of done can be written (open exploration), docs, slides: agy Neon high (`gemini-4-neon-xhigh` for hard edits); at quota, Codex Sol.
 - Hard analysis, investigations and second opinions without edits: Codex Astra xhigh.
 - Don't use Luna.
 - Always use the newest model of each tier: check `agy models`, `codex debug models` and `pi --list-models deepseek` and update the ids here. The Claude names are aliases that resolve to the latest. Neon, Sol, Astra, DeepSeek, Qwen4 and haiku scores are estimates; adjust them after use.
-- These are defaults, not limits: if output doesn't meet the bar, redo it with a stronger model without asking. Cost is a tie-breaker only; for anything that ships, intelligence > taste > cost.
+- If output doesn't meet the bar, redo it with a stronger model without asking. For reviews and redos, intelligence > taste > cost.
 
 ## Task board
 
