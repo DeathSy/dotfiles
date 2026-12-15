@@ -384,6 +384,15 @@ client ──sk- key──▶ LiteLLM, node6 port 18083 (office LAN + Tailscale)
   tokens yet, so cached input is charged at the full input price and input
   spend is overstated. Rate and token limits per key work regardless; budgets
   need the prices.
+- **Key for a colleague:** `qwen4-new-key <email>` on garage-hq
+  (`nixpkgs/home-manager/ai/qwen4-new-key.sh`, installed with the tunnel when
+  the private repo sets `dotfiles.ai.localLlm.lanUrl`, the office-LAN URL)
+  creates their user (`internal_user`, all three models) and a key aliased to
+  the email's local part. It refuses unless the gateway confirms neither
+  exists, tests the key (a failed test only warns), and prints a handover
+  note with the LAN URL to paste to them. The key is shown only there; keep no
+  copy (not in pass). If it stops after "user may have been created", delete
+  that user in the console before retrying.
 - **Keys per person or app** without the console: from garage-hq through the
   tunnel, with the
   master key (pass `workstation/qwen4-litellm-master-key`, admin only) in a
