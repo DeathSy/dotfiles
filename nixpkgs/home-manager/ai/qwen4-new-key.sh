@@ -26,7 +26,7 @@ unset master
 # Prints the response body on stdout; on an HTTP error prints it to stderr and fails.
 api() {
   local out
-  if ! out=$(curl -sS --fail-with-body --max-time "${TIMEOUT:-30}" -H @"$hdr" "$@"); then
+  if ! out=$(curl -sS --fail-with-body --max-time "${QWEN4_NEW_KEY_TIMEOUT:-30}" -H @"$hdr" "$@"); then
     echo "gateway request failed ($gateway; is local-llm-tunnel running, is the master key right?):" >&2
     printf '%s\n' "$out" >&2
     return 1
@@ -62,7 +62,7 @@ body=$(jq -n --arg e "$email" --arg a "$key_alias" --argjson m "$models" \
   '{user_email: $e, user_role: "internal_user", models: $m, key_alias: $a,
     auto_create_key: true, send_invite_email: false}')
 half="the user may have been created without a usable key: check the console and delete it before retrying"
-if ! resp=$(TIMEOUT=120 api "$gateway/user/new" -H 'Content-Type: application/json' -d "$body"); then
+if ! resp=$(QWEN4_NEW_KEY_TIMEOUT=120 api "$gateway/user/new" -H 'Content-Type: application/json' -d "$body"); then
   echo "$half" >&2
   exit 1
 fi
