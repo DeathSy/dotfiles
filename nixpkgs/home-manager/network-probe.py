@@ -31,7 +31,7 @@ HTTPS_URL = "https://www.google.com/generate_204"
 TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
 PING_RTT_RE = re.compile(r"\btime=([0-9]+(?:\.[0-9]+)?)\s*ms\b")
 # Team Cymru ASNs mapped to a short provider name (AIS wired line, TRUE 5G failover).
-PROVIDER_NAMES = {131445: "AIS", 133481: "AIS", 7470: "TRUE", 132061: "TRUE", 24378: "TRUE"}
+PROVIDER_NAMES = {131445: "AIS", 133481: "AIS", 45430: "AIS", 7470: "TRUE", 132061: "TRUE", 24378: "TRUE"}
 
 
 def log(msg):
@@ -177,15 +177,18 @@ def _cymru_txt(cmd):
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=3)
     if res.returncode != 0:
         return None
-    lines = [line.strip().strip('"') for line in (res.stdout or "").splitlines() if line.strip()]
+    lines = [line.strip().strip('"')
+             for line in (res.stdout or "").splitlines()
+             if line.strip() and not line.strip().startswith(";")]
     return lines[0] if lines else None
 
 
-def lookup_asn(ip):
+def lookup_asn(ip, gateway=None):
     """Return (asn, as_name, error) for an IPv4 address via Team Cymru DNS."""
+    server = [f"@{gateway}"] if gateway else []
     reverse = ".".join(reversed(ip.split("."))) + ".origin.asn.cymru.com"
     try:
-        line = _cymru_txt([DIG, "+short", "+time=2", "+tries=1", "TXT", reverse])
+        line = _cymru_txt([DIG, *server, "+short", "+time=2", "+tries=1", "TXT", reverse])
     except Exception as exc:
         return None, None, f"dig origin lookup ({type(exc).__name__})"
     if not line:
@@ -197,7 +200,7 @@ def lookup_asn(ip):
     asn = int(asn_tokens[0])
     as_name = ""
     try:
-        line2 = _cymru_txt([DIG, "+short", "+time=2", "+tries=1", "TXT", f"AS{asn}.asn.cymru.com"])
+        line2 = _cymru_txt([DIG, *server, "+short", "+time=2", "+tries=1", "TXT", f"AS{asn}.asn.cymru.com"])
     except Exception:
         line2 = None
     if line2:
@@ -212,11 +215,17 @@ def read_state(path):
     if not path:
         return {}
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(Path(path).expanduser(), encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+    if not isinstance(data, dict):
+        return {}
+    if isinstance(data.get("asn"), bool) or not isinstance(data.get("asn"), int):
+        return {}
+    if not isinstance(data.get("ip"), str) or not isinstance(data.get("as_name"), str):
+        return {}
+    return data
 
 
 def write_state(path, state):
@@ -230,21 +239,26 @@ def write_state(path, state):
     os.replace(tmp_path, path)
 
 
-def resolve_provider(interface, state_path=None):
+def resolve_provider(interface, gateway=None, state_path=None):
     """Return (info, ok, error). `info` is the cached dict when known, else None."""
     cache = read_state(state_path)
     ip, err = get_public_ip(interface)
     if not ip:
         return (cache or None), False, err or "no public IP"
     if cache.get("ip") == ip and cache.get("asn"):
-        return cache, True, None
-    asn, as_name, err = lookup_asn(ip)
+        cached = dict(cache)
+        cached["provider"] = PROVIDER_NAMES.get(cached["asn"]) or cached["as_name"] or f"AS{cached['asn']}"
+        return cached, True, None
+    asn, as_name, err = lookup_asn(ip, gateway)
     if asn is None:
         return (cache or None), False, err
     provider = PROVIDER_NAMES.get(asn) or as_name or f"AS{asn}"
     info = {"ip": ip, "asn": asn, "as_name": as_name, "provider": provider}
     if state_path:
-        write_state(state_path, info)
+        try:
+            write_state(state_path, info)
+        except Exception as exc:
+            log(f"state write failed: {exc}")
     return info, True, None
 
 
@@ -338,7 +352,7 @@ def main(argv=None):
         "internet": (probe_internet, interface),
         "dns": (probe_dns, gateway),
         "https": (probe_https,),
-        "provider": (resolve_provider, interface, args.state),
+        "provider": (resolve_provider, interface, gateway, args.state),
     }
     results = {}
     with ThreadPoolExecutor(max_workers=len(PROBES) + 1) as pool:
@@ -349,8 +363,6 @@ def main(argv=None):
             if not ok:
                 log(f"{name} failed: {err}")
         provider, provider_ok, provider_err = futures["provider"].result()
-        if not provider:
-            provider = None
         if not provider_ok:
             log(f"provider failed: {provider_err}")
 

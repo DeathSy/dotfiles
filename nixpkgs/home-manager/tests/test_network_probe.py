@@ -4,8 +4,11 @@
 Run: /usr/bin/python3 -I -B nixpkgs/home-manager/tests/test_network_probe.py
 """
 
+import contextlib
 import importlib.util
+import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -20,6 +23,7 @@ _spec.loader.exec_module(mod)
 TRACE_BODY = "ip=1.2.3.4\nloc=BKK\nts=1700000000.000\n"
 ORIGIN_BODY = '"131445 | 1.2.3.0/24 | TH | apnic | 2011-06-29"\n'
 ASNAME_BODY = '"131445 | TH | apnic | 2011-06-29 | AIS3G-2100-AS-AP - Advance Wireless Network, TH"\n'
+GATEWAY = "192.168.1.1"
 
 
 def cp(stdout="", stderr="", rc=0):
@@ -45,6 +49,11 @@ def make_run(trace_body=TRACE_BODY, trace_rc=0, origin_body=ORIGIN_BODY, origin_
         return cp(rc=1)
 
     return run, calls
+
+
+def cymru_calls(calls):
+    """The dig commands of a recorded run that target Team Cymru."""
+    return [cmd for cmd in calls if cmd[0] == mod.DIG and "cymru.com" in cmd[-1]]
 
 
 class TestTrace(unittest.TestCase):
@@ -111,6 +120,42 @@ class TestCymru(unittest.TestCase):
         self.assertEqual(as_name, "")
         self.assertIsNone(err)
 
+    def test_gateway_is_used_for_both_queries(self):
+        run, calls = make_run()
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("1.2.3.4", GATEWAY)
+        self.assertEqual(asn, 131445)
+        self.assertIsNone(err)
+        queries = cymru_calls(calls)
+        self.assertEqual(len(queries), 2)
+        for cmd in queries:
+            self.assertIn(f"@{GATEWAY}", cmd)
+
+    def test_no_gateway_keeps_system_resolver(self):
+        run, calls = make_run()
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("1.2.3.4")
+        self.assertEqual(asn, 131445)
+        self.assertIsNone(err)
+        for cmd in cymru_calls(calls):
+            self.assertFalse(any(part.startswith("@") for part in cmd))
+
+    def test_dig_comment_lines_are_skipped(self):
+        run, _ = make_run(origin_body=";; Truncated, retrying\n\"99999 | 1.2.3.0/24 | TH | apnic | 2011-06-29\"\n",
+                          asname_body=";; warning line\n\"99999 | TH | apnic | 2011-06-29 | Some Net, TH\"\n")
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, as_name, err = mod.lookup_asn("1.2.3.4")
+        self.assertEqual(asn, 99999)
+        self.assertEqual(as_name, "Some Net")
+        self.assertIsNone(err)
+
+    def test_only_comment_lines_is_no_answer(self):
+        run, _ = make_run(origin_body=";; connection timed out; no servers could be reached\n")
+        with mock.patch.object(mod.subprocess, "run", run):
+            asn, _, err = mod.lookup_asn("1.2.3.4")
+        self.assertIsNone(asn)
+        self.assertIsNotNone(err)
+
 
 class TestCache(unittest.TestCase):
     def test_same_ip_no_dig_new_ip_redig(self):
@@ -118,7 +163,7 @@ class TestCache(unittest.TestCase):
             state_path = str(Path(tmp) / "state" / "provider.json")
             run, calls = make_run()
             with mock.patch.object(mod.subprocess, "run", run):
-                info, ok, err = mod.resolve_provider("en0", state_path)
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
             self.assertTrue(ok)
             self.assertIsNone(err)
             self.assertEqual(info["provider"], "AIS")
@@ -130,14 +175,14 @@ class TestCache(unittest.TestCase):
 
             calls.clear()
             with mock.patch.object(mod.subprocess, "run", run):
-                info, ok, err = mod.resolve_provider("en0", state_path)
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
             self.assertTrue(ok)
             self.assertEqual(info["provider"], "AIS")
             self.assertEqual([c for c in calls if c[0] == mod.DIG], [])
 
             run2, calls2 = make_run(trace_body="ip=5.6.7.8\n", asname_body=ASNAME_BODY)
             with mock.patch.object(mod.subprocess, "run", run2):
-                info, ok, err = mod.resolve_provider("en0", state_path)
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
             self.assertTrue(ok)
             self.assertEqual(info["provider"], "AIS")
             self.assertEqual(sum(1 for c in calls2 if c[0] == mod.DIG), 2)
@@ -152,7 +197,7 @@ class TestCache(unittest.TestCase):
                                          "provider": "AIS"})
             run, _ = make_run(trace_rc=28)
             with mock.patch.object(mod.subprocess, "run", run):
-                info, ok, err = mod.resolve_provider("en0", state_path)
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
             self.assertFalse(ok)
             self.assertIsNotNone(err)
             self.assertEqual(info["provider"], "AIS")
@@ -160,6 +205,62 @@ class TestCache(unittest.TestCase):
                               1700000000, provider=info, provider_ok=ok)
             self.assertIn('network_wan_provider_info{asn="131445",provider="AIS"', text)
             self.assertIn("network_wan_provider_lookup_success 0\n", text)
+
+    def test_write_state_failure_still_returns_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "provider.json")
+            run, _ = make_run()
+            stderr = io.StringIO()
+            with mock.patch.object(mod.subprocess, "run", run), \
+                    mock.patch.object(mod, "write_state", side_effect=OSError("disk full")), \
+                    contextlib.redirect_stderr(stderr):
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(info, {"ip": "1.2.3.4", "asn": 131445,
+                                    "as_name": "AIS3G-2100-AS-AP - Advance Wireless Network",
+                                    "provider": "AIS"})
+            self.assertIn("disk full", stderr.getvalue())
+
+    def test_cache_hit_recomputes_stale_provider_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = str(Path(tmp) / "provider.json")
+            mod.write_state(state_path, {"ip": "1.2.3.4", "asn": 45430,
+                                         "as_name": "TOT-public", "provider": "Stale Old Name"})
+            run, calls = make_run()
+            with mock.patch.object(mod.subprocess, "run", run):
+                info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(info["provider"], "AIS")
+            self.assertEqual([c for c in calls if c[0] == mod.DIG], [])
+
+    def test_broken_state_file_is_ignored(self):
+        for broken in ({"foo": 1},
+                       {"ip": "1.2.3.4", "asn": "131445", "as_name": "x"},
+                       {"ip": "1.2.3.4", "asn": True, "as_name": "x"},
+                       {"ip": "1.2.3.4", "asn": 131445, "as_name": 42},
+                       {"ip": 1, "asn": 131445, "as_name": "x"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                state_path = str(Path(tmp) / "provider.json")
+                mod.write_state(state_path, broken)
+                self.assertEqual(mod.read_state(state_path), {})
+                run, calls = make_run()
+                with mock.patch.object(mod.subprocess, "run", run):
+                    info, ok, err = mod.resolve_provider("en0", GATEWAY, state_path)
+                self.assertTrue(ok)
+                self.assertIsNone(err)
+                self.assertEqual(info["provider"], "AIS")
+                self.assertEqual(sum(1 for c in calls if c[0] == mod.DIG), 2)
+
+    def test_read_state_expanduser(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"HOME": tmp}):
+            state_path = "~/provider.json"
+            mod.write_state(state_path, {"ip": "1.2.3.4", "asn": 131445,
+                                         "as_name": "AIS3G-2100-AS-AP - Advance Wireless Network",
+                                         "provider": "AIS"})
+            self.assertEqual(mod.read_state(state_path)["asn"], 131445)
 
 
 class TestUnknownAsn(unittest.TestCase):
@@ -169,14 +270,14 @@ class TestUnknownAsn(unittest.TestCase):
             run, _ = make_run(origin_body='"99999 | 1.2.3.0/24 | TH | apnic | 2011-06-29"\n',
                               asname_body='"99999 | TH | apnic | 2011-06-29 | Some Unknown Net, TH"\n')
             with mock.patch.object(mod.subprocess, "run", run):
-                info, ok, _ = mod.resolve_provider("en0", state_path)
+                info, ok, _ = mod.resolve_provider("en0", GATEWAY, state_path)
             self.assertTrue(ok)
             self.assertEqual(info["provider"], "Some Unknown Net")
 
             run2, _ = make_run(origin_body='"99999 | 1.2.3.0/24 | TH | apnic | 2011-06-29"\n',
                                asname_rc=9)
             with mock.patch.object(mod.subprocess, "run", run2):
-                info, ok, _ = mod.resolve_provider("en0", None)
+                info, ok, _ = mod.resolve_provider("en0", GATEWAY, None)
             self.assertTrue(ok)
             self.assertEqual(info["provider"], "AS99999")
 
