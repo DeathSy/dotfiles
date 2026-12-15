@@ -970,7 +970,12 @@ default plugins.
   is answered anywhere.
   Hermes subscribes to `message.channels`/`message.groups` so it can follow up
   in a thread it was mentioned in, so the gateway receives every message in
-  the channels July is invited to (it answers none of them unprompted). In a
+  the channels July is invited to (it answers none of them unprompted). Once
+  in a thread, July sees every later reply but doesn't answer them all:
+  replies that open by @mentioning someone else never reach it
+  (`slack.ignore_other_user_mentions`), and for other unmentioned replies
+  SOUL.md tells it when to speak; its `[SILENT]` then posts nothing
+  (`slack.thread_followup_silence`; DMs and @mentions always get an answer). In a
   channel thread Hermes adds up to 30 earlier thread messages as context;
   messages from people outside the allowlist are tagged `[unverified]` and
   the model is told not to follow them, which is a prompt-level guard only.

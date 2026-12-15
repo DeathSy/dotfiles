@@ -306,6 +306,10 @@ let
     (eq [ "slack" "unauthorized_dm_behavior" ] "ignore")
     (eq [ "slack" "require_mention" ] true)
     (eq [ "slack" "free_response_channels" ] "")
+    # Threads July follows: skip replies that open by @mentioning someone else, and let
+    # July's [SILENT] stand on other unaddressed replies (SOUL.md says when to speak).
+    (eq [ "slack" "ignore_other_user_mentions" ] true)
+    (eq [ "slack" "thread_followup_silence" ] true)
     # The owner chose smart approvals (2026-11-23): an auxiliary model approves low-risk
     # commands (code exploration), denies clearly dangerous ones and escalates the rest to the owner.
     (eq [ "approvals" "mode" ] "smart")
