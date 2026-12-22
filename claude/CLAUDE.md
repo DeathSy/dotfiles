@@ -50,7 +50,7 @@ Every PR body gets a "Before / After" section, above the attribution lines, that
 
 ## Roles
 
-- Main session: the session the user works with in a project, opus at default effort. It talks with the user, splits requests into tasks on the board, writes briefs and starts workers. It commits each worker's changes on the task branch before review, runs checks, then opens the PR with before/after evidence (or merges locally where the project has no PR flow); pushing or merging shared branches follows the project's rules or the user's go. It owns user-facing work (UI, copy, API design: taste >= 7) and high-stakes work: it designs, specs and checks them; a worker may implement them. Switch to fable only for demanding long-horizon work (deep research, a large design) or when opus visibly falls short; adjust effort first. Any session can consult fable on hard architecture, planning and judgment calls.
+- Main session: the session the user works with in a project, opus at default effort. It talks with the user, splits requests into tasks on the board, writes briefs and starts workers. It commits each worker's changes on the task branch before review, runs checks, then opens the PR with before/after evidence (or merges locally where the project has no PR flow); pushing or merging shared branches follows the project's rules or the user's go. It owns user-facing work (UI, copy, API design: taste >= 7) and high-stakes work: it designs, specs and checks them; a worker may implement them. Switch to fable only when opus visibly falls short; adjust effort first. Any session can consult fable on hard architecture, planning and judgment calls.
 - Workers: agy (Antigravity CLI, Gemini), Codex (GPT) and pi (Qwen4, DeepSeek) in herdr terminals (`hc`), mostly free. They do the jobs below.
 - Reviewer: a Claude session per main session, `<session>-review`, runs both review stages (see Reviews). Nobody reviews their own work.
 - Claude subagents: haiku (`subagent_type: "haiku"`) for exploration (searching and reading code or docs, reporting back) and support work (triage, routing, lookups, short factual answers; also as the main model of a support session such as July); opus when the question needs judgment or before a root-cause analysis goes out. Never Haiku 4.5 or older, and never haiku for reviews, user-facing or hard coding work. Other Claude models run via the agent/workflow `model` parameter.
@@ -62,17 +62,17 @@ Rankings, higher = better. Cost reflects what i actually pay (OpenAI and Google 
 
 | model                       | runs in     | cost | Intelligence | taste |
 | --------------------------- | ----------- | ---- | ------------ | ----- |
-| haiku                       | Claude Code | 8    | 7            | 5     |
-| sonnet                      | Claude Code | 6    | 6            | 7     |
-| opus                        | Claude Code | 5    | 8            | 8     |
-| fable                       | Claude Code | 2    | 9            | 9     |
+| haiku (Haiku 5.5)           | Claude Code | 8    | 7            | 5     |
+| sonnet (Sonnet 5.6)         | Claude Code | 6    | 8            | 7     |
+| opus (Opus 5.6)             | Claude Code | 5    | 9            | 8     |
+| fable (Fable 5.2)           | Claude Code | 2    | 9            | 9     |
 | Neon (`gemini-4-neon-high`) | agy         | 9    | 9            | 6     |
 | Sol (`gpt-6.2-sol`)         | Codex       | 9    | 8            | 5     |
 | Astra (`gpt-6.3-astra`)     | Codex       | 8    | 9            | 6     |
 | DeepSeek V4.1 Flash (`openrouter/deepseek/deepseek-v4.1-flash`) | pi | 8 | 6 | 4 |
 | Qwen4 35B-A3B (`workstation/qwen4-35b-a3b`) | pi | 10 | 5 | 4 |
 
-Qwen4 runs free on the office GPU cluster. DeepSeek is paid per token via OpenRouter (~$0.3–0.6 per task).
+Opus 5.6 (2026-12-21) tops Artificial Analysis (65; Fable 5.2: 62) at half Fable's price; LLM-pretraining work goes to Opus 5.5. Qwen4 runs free on the office GPU cluster. DeepSeek is paid per token via OpenRouter (~$0.3–0.6 per task).
 
 Who gets what:
 
@@ -80,7 +80,7 @@ Who gets what:
 - Only when no definition of done can be written (open exploration), docs, slides: agy Neon high (`gemini-4-neon-xhigh` for hard edits); at quota, Codex Sol.
 - Hard analysis, investigations and second opinions without edits: Codex Astra xhigh.
 - Don't use Luna.
-- Always use the newest model of each tier: check `agy models`, `codex debug models` and `pi --list-models deepseek` and update the ids here. The Claude names are aliases that resolve to the latest. Neon, Sol, Astra, DeepSeek, Qwen4 and haiku scores are estimates; adjust them after use.
+- Always use the newest model of each tier: check `agy models`, `codex debug models` and `pi --list-models deepseek` and update the ids here. The Claude names are aliases that resolve to the latest. Non-Claude and haiku scores are estimates; adjust them after use.
 - If output doesn't meet the bar, redo it with a stronger model without asking. For reviews and redos, intelligence > taste > cost.
 
 ## Task board
