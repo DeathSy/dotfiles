@@ -33,7 +33,7 @@ let
   share = "${home}/.local/share/hermes-inbox";
   secretsPath = "${home}/.local/bin/hermes-secrets";
   timeout = "${pkgs.coreutils}/bin/timeout";
-  sonnet = "claude-sonnet-5-5";
+  sonnet = "claude-sonnet-5-6";
   haiku = "claude-haiku-5-5";
   cfg = config.dotfiles.ai.hermes;
 
