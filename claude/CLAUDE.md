@@ -127,7 +127,7 @@ Only requests that change files go on the board. The main session splits them in
 
 - Subagents can't write report files (the harness blocks it). Tell them up front to return findings as text in their final message.
 - Final results are truncated at ~4,000 chars; very large ones can come back empty. For long reports, ask subagents up front to send them via SendMessage in ≤3,500-char parts, or use `schema` for compact structured output.
-- Don't idle waiting for a background job's completion notice; it may not arrive. Poll its output file or pid yourself with a time limit.
+- Subagent completion notices may not arrive: check with a time limit. Background Bash notices are reliable: set a time limit, don't poll.
 - Claude Code bug (seen 2026-10-03): subagents started by a background teammate can't return results to it (hand-back fails, their SendMessage reaches only the main session, a built-in hook makes them retry endlessly). Teammates don't start subagents: they work themselves, drive workers through herdr, or ask the main session to start Claude subagents and pass the results back.
 
 # graphify
